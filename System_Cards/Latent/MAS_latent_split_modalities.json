@@ -1,0 +1,179 @@
+{
+  "schema_version": 3,
+  "name": "MAS_latent_split_modalities",
+  "description": "Frozen four agent baseline. Latent content; split modality access. Text action and target selection. Three scheduled visits per agent, interrupted by question chains; early prediction consensus. Final mean of current valid predictions.",
+  "execution_mode": "schedule",
+  "communication": "latent",
+  "schedule": [
+    "agent_1",
+    "agent_2",
+    "agent_3",
+    "agent_4"
+  ],
+  "schedule_repeats": 3,
+  "early_consensus": true,
+  "agents": [
+    {
+      "id": "agent_1",
+      "tools": [
+        "summarize",
+        "query",
+        "answer",
+        "delegate",
+        "predict",
+        "cot"
+      ],
+      "data_access": {
+        "ehr": "all"
+      },
+      "initial_reads": [
+        "ehr"
+      ],
+      "max_rounds": 3,
+      "generation": {
+        "do_sample": true,
+        "temperature": 0.6,
+        "max_new_tokens": 512
+      },
+      "system_access": "local",
+      "missingness_access": true,
+      "memory_access": true
+    },
+    {
+      "id": "agent_2",
+      "tools": [
+        "summarize",
+        "query",
+        "answer",
+        "delegate",
+        "predict",
+        "cot"
+      ],
+      "data_access": {
+        "cxr": "all"
+      },
+      "initial_reads": [
+        "cxr"
+      ],
+      "max_rounds": 3,
+      "generation": {
+        "do_sample": true,
+        "temperature": 0.8,
+        "max_new_tokens": 512
+      },
+      "system_access": "local",
+      "missingness_access": true,
+      "memory_access": true
+    },
+    {
+      "id": "agent_3",
+      "tools": [
+        "summarize",
+        "query",
+        "answer",
+        "delegate",
+        "predict",
+        "cot"
+      ],
+      "data_access": {
+        "rr": "all"
+      },
+      "initial_reads": [
+        "rr"
+      ],
+      "max_rounds": 3,
+      "generation": {
+        "do_sample": true,
+        "temperature": 1.0,
+        "max_new_tokens": 512
+      },
+      "system_access": "local",
+      "missingness_access": true,
+      "memory_access": true
+    },
+    {
+      "id": "agent_4",
+      "tools": [
+        "summarize",
+        "query",
+        "answer",
+        "delegate",
+        "predict",
+        "cot"
+      ],
+      "data_access": {
+        "ps": "all"
+      },
+      "initial_reads": [
+        "ps"
+      ],
+      "max_rounds": 3,
+      "generation": {
+        "do_sample": true,
+        "temperature": 1.2,
+        "max_new_tokens": 512
+      },
+      "system_access": "local",
+      "missingness_access": true,
+      "memory_access": true
+    }
+  ],
+  "edges": [
+    [
+      "agent_1",
+      "agent_2"
+    ],
+    [
+      "agent_1",
+      "agent_3"
+    ],
+    [
+      "agent_1",
+      "agent_4"
+    ],
+    [
+      "agent_2",
+      "agent_1"
+    ],
+    [
+      "agent_2",
+      "agent_3"
+    ],
+    [
+      "agent_2",
+      "agent_4"
+    ],
+    [
+      "agent_3",
+      "agent_1"
+    ],
+    [
+      "agent_3",
+      "agent_2"
+    ],
+    [
+      "agent_3",
+      "agent_4"
+    ],
+    [
+      "agent_4",
+      "agent_1"
+    ],
+    [
+      "agent_4",
+      "agent_2"
+    ],
+    [
+      "agent_4",
+      "agent_3"
+    ]
+  ],
+  "aggregation": "mean",
+  "latent_content": {
+    "message_steps": 32,
+    "reasoning_steps": 32,
+    "alignment_ridge": 0.0001,
+    "alignment_cache_dir": null,
+    "save_vectors": true
+  }
+}

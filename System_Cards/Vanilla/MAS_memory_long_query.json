@@ -1,0 +1,147 @@
+{
+  "schema_version": 3,
+  "name": "centralized_memory_long_query",
+  "description": "One coordinator queries four modality experts, each with access to its full assigned modality. Every agent automatically receives its own history. Ten coordinator visits allow up to nine sequential query and answer cycles before a final prediction; the coordinator can predict sooner. Experts can be revisited for follow-up questions up to nine times each. A root reply starts the coordinator's next visit; experts retain their earlier questions and answers. Only the coordinator predicts.",
+  "execution_mode": "bounded_walk",
+  "entry_agent": "coordinator",
+  "agents": [
+    {
+      "id": "coordinator",
+      "tools": [
+        "query",
+        "predict",
+        "cot"
+      ],
+      "data_access": {},
+      "initial_reads": [],
+      "max_rounds": 10,
+      "generation": {
+        "do_sample": true,
+        "temperature": 0.6,
+        "max_new_tokens": 512
+      },
+      "system_access": "full",
+      "missingness_access": true,
+      "memory_access": true
+    },
+    {
+      "id": "electronic_health_records",
+      "tools": [
+        "answer"
+      ],
+      "data_access": {
+        "ehr": "all"
+      },
+      "initial_reads": [
+        "ehr"
+      ],
+      "max_rounds": 9,
+      "generation": {
+        "do_sample": true,
+        "temperature": 0.6,
+        "max_new_tokens": 512
+      },
+      "system_access": "local",
+      "missingness_access": false,
+      "memory_access": true
+    },
+    {
+      "id": "chest_xray",
+      "tools": [
+        "answer"
+      ],
+      "data_access": {
+        "cxr": "all"
+      },
+      "initial_reads": [
+        "cxr"
+      ],
+      "max_rounds": 9,
+      "generation": {
+        "do_sample": true,
+        "temperature": 0.8,
+        "max_new_tokens": 512
+      },
+      "system_access": "local",
+      "missingness_access": false,
+      "memory_access": true
+    },
+    {
+      "id": "radiology_reports",
+      "tools": [
+        "answer"
+      ],
+      "data_access": {
+        "rr": "all"
+      },
+      "initial_reads": [
+        "rr"
+      ],
+      "max_rounds": 9,
+      "generation": {
+        "do_sample": true,
+        "temperature": 1,
+        "max_new_tokens": 512
+      },
+      "system_access": "local",
+      "missingness_access": false,
+      "memory_access": true
+    },
+    {
+      "id": "patient_summary",
+      "tools": [
+        "answer"
+      ],
+      "data_access": {
+        "ps": "all"
+      },
+      "initial_reads": [
+        "ps"
+      ],
+      "max_rounds": 9,
+      "generation": {
+        "do_sample": true,
+        "temperature": 1.2,
+        "max_new_tokens": 512
+      },
+      "system_access": "local",
+      "missingness_access": false,
+      "memory_access": true
+    }
+  ],
+  "edges": [
+    [
+      "coordinator",
+      "electronic_health_records"
+    ],
+    [
+      "electronic_health_records",
+      "coordinator"
+    ],
+    [
+      "coordinator",
+      "chest_xray"
+    ],
+    [
+      "chest_xray",
+      "coordinator"
+    ],
+    [
+      "coordinator",
+      "radiology_reports"
+    ],
+    [
+      "radiology_reports",
+      "coordinator"
+    ],
+    [
+      "coordinator",
+      "patient_summary"
+    ],
+    [
+      "patient_summary",
+      "coordinator"
+    ]
+  ],
+  "aggregation": "mean"
+}

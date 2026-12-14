@@ -1,0 +1,41 @@
+{
+  "schema_version": 3,
+  "name": "sas_zero_shot",
+  "description": "One frozen multimodal agent reads all permitted modalities and predicts directly without an assessment generation.",
+  "execution_mode": "schedule",
+  "schedule": [
+    "predictor"
+  ],
+  "schedule_repeats": 1,
+  "early_consensus": false,
+  "agents": [
+    {
+      "id": "predictor",
+      "tools": [
+        "predict"
+      ],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      },
+      "initial_reads": [
+        "ehr",
+        "cxr",
+        "rr",
+        "ps"
+      ],
+      "max_rounds": 1,
+      "generation": {
+        "do_sample": false,
+        "max_new_tokens": 512
+      },
+      "system_access": "local",
+      "missingness_access": false,
+      "memory_access": false
+    }
+  ],
+  "edges": [],
+  "aggregation": "mean"
+}

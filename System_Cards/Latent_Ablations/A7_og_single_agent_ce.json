@@ -1,0 +1,63 @@
+{
+  "schema_version": 3,
+  "name": "A7_og_single_agent_ce_with_memory",
+  "description": "Original continuous-tool model with one agent: same evidence encoding, learned slots, data mask, tool modules, private memory and memory gate as C6. One local memory update before final prediction, with no inter-agent edges. CE only, same learning rate and training settings.",
+  "execution_mode": "latent",
+  "aggregation": "weighted_mean",
+  "agents": [
+    {
+      "id": "agent_1",
+      "tools": [
+        "query",
+        "answer",
+        "summarize",
+        "delegate",
+        "predict"
+      ],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      },
+      "memory_access": true,
+      "missingness_access": true,
+      "system_access": "local"
+    }
+  ],
+  "edges": [],
+  "latent": {
+    "hidden_size": 128,
+    "evidence_slots": 32,
+    "message_slots": 4,
+    "data_penalty": 0.0,
+    "overlap_penalty": 0.0,
+    "communication_penalty": 0.0,
+    "balance_penalty": 0.0,
+    "decode_stays": 0,
+    "save_vectors": false,
+    "variant": "continuous_tools",
+    "evidence_encoding": "joint",
+    "objective": "cross_entropy",
+    "max_depth": 1,
+    "private_memory": true
+  },
+  "training": {
+    "learning_rate": 0.0003,
+    "epochs": 20,
+    "early_stopping_patience": 3,
+    "batch_size": 3,
+    "inference_batch_size": 3,
+    "gradient_accumulation_steps": 1,
+    "weight_decay": 0.0,
+    "optimizer": "adamw",
+    "lr_scheduler": "linear",
+    "warmup_ratio": 0.03,
+    "max_grad_norm": 1.0,
+    "gradient_checkpointing": true,
+    "num_train_samples": "all",
+    "num_val_samples": "all",
+    "train_complete_cases_only": false,
+    "selection_metric": "auroc"
+  }
+}

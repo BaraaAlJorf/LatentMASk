@@ -1,0 +1,82 @@
+{
+  "schema_version": 3,
+  "name": "B_LatentMAS_paper_sequential",
+  "description": "Clinical VLM adaptation of the official HF implementation: fixed alignment, 40 latent steps per intermediate agent, complete accumulated per-layer KV transfer, solver text reasoning and binary risk readout. Hierarchical denotes the upstream expert prompt family with accumulated shared KV. No private agent memory module or learned memory gate is used. KV remains the paper communication mechanism.",
+  "execution_mode": "latent_mas_paper",
+  "aggregation": "weighted_mean",
+  "agents": [
+    {
+      "id": "planner",
+      "tools": [],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      }
+    },
+    {
+      "id": "critic",
+      "tools": [],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      }
+    },
+    {
+      "id": "refiner",
+      "tools": [],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      }
+    },
+    {
+      "id": "solver",
+      "tools": [
+        "predict"
+      ],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      }
+    }
+  ],
+  "edges": [
+    [
+      "planner",
+      "critic"
+    ],
+    [
+      "critic",
+      "refiner"
+    ],
+    [
+      "refiner",
+      "solver"
+    ]
+  ],
+  "paper": {
+    "topology": "sequential",
+    "latent_steps": 40,
+    "solver_max_tokens": 512,
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "memory_flow": "official_hf_accumulated_kv"
+  },
+  "provenance": {
+    "paper": "https://arxiv.org/abs/2511.20639",
+    "implementation": "https://github.com/Gen-Verse/LatentMAS",
+    "adaptations": [
+      "Qwen2.5-VL native multimodal patient inputs",
+      "Clinical mortality/LOS role prompts",
+      "Yes/No risk probabilities after final solver reasoning"
+    ]
+  }
+}

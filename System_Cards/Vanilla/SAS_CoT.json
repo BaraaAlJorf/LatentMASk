@@ -1,0 +1,43 @@
+{
+  "schema_version": 3,
+  "name": "sas_cot",
+  "description": "One frozen multimodal agent reads all permitted modalities, generates a concise assessment, and then predicts.",
+  "execution_mode": "schedule",
+  "schedule": [
+    "predictor"
+  ],
+  "schedule_repeats": 1,
+  "early_consensus": false,
+  "agents": [
+    {
+      "id": "predictor",
+      "tools": [
+        "predict",
+        "cot"
+      ],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      },
+      "initial_reads": [
+        "ehr",
+        "cxr",
+        "rr",
+        "ps"
+      ],
+      "max_rounds": 1,
+      "generation": {
+        "do_sample": true,
+        "temperature": 0.6,
+        "max_new_tokens": 512
+      },
+      "system_access": "local",
+      "missingness_access": false,
+      "memory_access": false
+    }
+  ],
+  "edges": [],
+  "aggregation": "mean"
+}

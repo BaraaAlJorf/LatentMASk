@@ -1,0 +1,169 @@
+{
+  "schema_version": 3,
+  "name": "A5_og_unimodal_encoding_ce_nomem",
+  "description": "Original continuous tools with 4 agents and unimodal evidence encoding. CE only, with zero weight decay. Private agent memory and its gate are disabled.",
+  "execution_mode": "latent",
+  "aggregation": "weighted_mean",
+  "agents": [
+    {
+      "id": "agent_1",
+      "tools": [
+        "query",
+        "answer",
+        "summarize",
+        "delegate",
+        "predict"
+      ],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      },
+      "memory_access": false,
+      "missingness_access": true,
+      "system_access": "local"
+    },
+    {
+      "id": "agent_2",
+      "tools": [
+        "query",
+        "answer",
+        "summarize",
+        "delegate",
+        "predict"
+      ],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      },
+      "memory_access": false,
+      "missingness_access": true,
+      "system_access": "local"
+    },
+    {
+      "id": "agent_3",
+      "tools": [
+        "query",
+        "answer",
+        "summarize",
+        "delegate",
+        "predict"
+      ],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      },
+      "memory_access": false,
+      "missingness_access": true,
+      "system_access": "local"
+    },
+    {
+      "id": "agent_4",
+      "tools": [
+        "query",
+        "answer",
+        "summarize",
+        "delegate",
+        "predict"
+      ],
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      },
+      "memory_access": false,
+      "missingness_access": true,
+      "system_access": "local"
+    }
+  ],
+  "edges": [
+    [
+      "agent_1",
+      "agent_2"
+    ],
+    [
+      "agent_1",
+      "agent_3"
+    ],
+    [
+      "agent_1",
+      "agent_4"
+    ],
+    [
+      "agent_2",
+      "agent_1"
+    ],
+    [
+      "agent_2",
+      "agent_3"
+    ],
+    [
+      "agent_2",
+      "agent_4"
+    ],
+    [
+      "agent_3",
+      "agent_1"
+    ],
+    [
+      "agent_3",
+      "agent_2"
+    ],
+    [
+      "agent_3",
+      "agent_4"
+    ],
+    [
+      "agent_4",
+      "agent_1"
+    ],
+    [
+      "agent_4",
+      "agent_2"
+    ],
+    [
+      "agent_4",
+      "agent_3"
+    ]
+  ],
+  "latent": {
+    "hidden_size": 128,
+    "evidence_slots": 32,
+    "message_slots": 4,
+    "data_penalty": 0.0,
+    "overlap_penalty": 0.0,
+    "communication_penalty": 0.0,
+    "balance_penalty": 0.0,
+    "decode_stays": 0,
+    "save_vectors": false,
+    "variant": "continuous_tools",
+    "evidence_encoding": "unimodal",
+    "objective": "cross_entropy",
+    "max_depth": 1,
+    "private_memory": false
+  },
+  "training": {
+    "learning_rate": 0.0003,
+    "epochs": 20,
+    "early_stopping_patience": 3,
+    "batch_size": 3,
+    "inference_batch_size": 3,
+    "gradient_accumulation_steps": 1,
+    "weight_decay": 0.0,
+    "optimizer": "adamw",
+    "lr_scheduler": "linear",
+    "warmup_ratio": 0.03,
+    "max_grad_norm": 1.0,
+    "gradient_checkpointing": true,
+    "num_train_samples": "all",
+    "num_val_samples": "all",
+    "train_complete_cases_only": false,
+    "selection_metric": "auroc"
+  }
+}
