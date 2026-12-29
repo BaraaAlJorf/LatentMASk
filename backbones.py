@@ -966,6 +966,12 @@ def load_backbone(args):
     """Entry point used by main.py."""
     card = getattr(args, "resolved_system_card", {})
 
+    native_text = (args.model_id in CONTINUOUS_MODELS
+                   and card.get("execution_mode") not in {"latent", "latent_mas_paper"}
+                   and card.get("communication") != "latent")
+    if card.get("execution_mode") == "communication_vectors" or native_text:
+        return load_continuous_backbone(args)
+
     if (
         card.get("execution_mode") in {"latent", "latent_mas_paper"}
         or card.get("communication") == "latent"
@@ -1327,6 +1333,15 @@ def generate_response(
 ):
     model_id = getattr(model, "model_id", "") or ""
 
+    if getattr(model, "_native_continuous_api", False):
+        bridge = ContinuousBackbone(model, processor)
+        inputs, images = bridge.prepare(prompts)
+        bridge.check_length(inputs["input_ids"].shape[1] + max_tokens)
+        with torch.inference_mode():
+            outputs = model.generate(**inputs, max_new_tokens=max_tokens, **generation_kwargs)
+        _record_native_generation_usage(model, bridge, inputs, images, outputs)
+        return processor.batch_decode(outputs[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+
     if _is_internvl_model(model_id):
         return [
             _internvl_generate_one(
@@ -1445,6 +1460,17 @@ def generate_yes_no_probability(
     max_tokens=1,
 ):
     model_id = getattr(model, "model_id", "") or ""
+
+    if getattr(model, "_native_continuous_api", False):
+        bridge = ContinuousBackbone(model, processor)
+        with torch.inference_mode():
+            result = bridge.forward(prompts, [{} for _ in prompts])
+            logits = result["answer_logits"]
+            probabilities = logits[:, [bridge.no_id, bridge.yes_id]].float().softmax(-1)[:, 1]
+        model._last_native_usage = [{"input_positions": row["input_tokens"], "generated_text_tokens": 0,
+            "generated_positions": 0, "latent_positions": 0, "input_images": row["input_images"]} for row in result["counts"]]
+        decoded = bridge.tokenizer.batch_decode(logits.argmax(-1)[:, None], skip_special_tokens=True)
+        return [value.strip() for value in decoded], probabilities.float().cpu().numpy()
 
     if _is_internvl_model(model_id):
         results = [
@@ -1822,7 +1848,7 @@ class VectorBackbone:
         observed EHR cells, report sentences, summary sentences, then one image.
         No label field is read. Vision uses Qwen's frozen native vision encoder.
         """
-        from data_utils import evidence_pieces
+        from data.data_utils import evidence_pieces
         chunks = []
         for piece in evidence_pieces(patient):
             ids = self.ids(piece["text"] + "\n")
@@ -1963,3 +1989,397 @@ class VectorBackbone:
             past_key_values=DynamicCache() if past is None else past,
             use_cache=True, return_dict=True)
         return outputs.last_hidden_state[0, -1], outputs.past_key_values, offset
+
+
+# New native multimodal path. Legacy Qwen2.5 implementations above stay separate.
+# Reviewed native interfaces: HF Transformers modeling_qwen3_5.py and
+# modeling_gemma4.py, plus the five publishers' model cards (2026-12-28).
+CONTINUOUS_MODELS = {
+    "Qwen/Qwen3.5-4B": "qwen3_5",
+    "Qwen/Qwen3.5-9B": "qwen3_5",
+    "Qwen/Qwen3.5-27B": "qwen3_5",
+    "google/medgemma-2-E4B-it": "gemma4",
+    "google/medgemma-2-26B-A4B-it": "gemma4",
+}
+
+
+def _continuous_cache_dir(path, model_id):
+    """Accept an existing Hub cache or HF_HOME containing its hub directory."""
+    from pathlib import Path
+    root = Path(path).expanduser().resolve()
+    model_directory = "models--" + model_id.replace("/", "--")
+    candidates = [candidate for candidate in (root, root / "hub") if (candidate / model_directory).is_dir()]
+    if len(candidates) != 1:
+        raise RuntimeError(f"Expected exactly one existing cache for {model_id} under {root} or its hub subdirectory; "
+                           "no model download or cache change was attempted.")
+    return str(candidates[0])
+
+
+def load_continuous_backbone(args):
+    """Load supported native models from the configured existing HF cache."""
+    import transformers
+    if args.model_id not in CONTINUOUS_MODELS:
+        raise ValueError("The new communication method requires one of the five documented backbones.")
+    factory = getattr(transformers, "AutoModelForMultimodalLM", None)
+    if factory is None:
+        raise RuntimeError("Installed Transformers lacks AutoModelForMultimodalLM. Inspect the existing "
+                           "environment before upgrading; MedGemma 2 documents Transformers >=5.10.1.")
+    dtype = getattr(args, "dtype", "auto")
+    if dtype != "auto":
+        dtype = getattr(torch, dtype, None)
+        if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            raise ValueError("dtype must be auto, float16, bfloat16 or float32.")
+    options = {"revision": getattr(args, "model_revision", None), "local_files_only": True,
+               "trust_remote_code": False,
+               "token": os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")}
+    if getattr(args, "hf_cache", None):
+        options["cache_dir"] = _continuous_cache_dir(args.hf_cache, args.model_id)
+    weights_path = getattr(args, "native_weights_path", None)
+    processor_path = weights_path if weights_path and getattr(args, "native_processor_from_weights", False) else (getattr(args, "processor_id", None) or args.model_id)
+    processor = AutoProcessor.from_pretrained(processor_path, **options)
+    kwargs = {**options, "dtype": dtype, "device_map": getattr(args, "device_map", "auto")}
+    frozen_offload = bool(getattr(args, "native_frozen_cpu_offload", False))
+    if frozen_offload:
+        kwargs["device_map"] = "cpu"
+    memory_budget = getattr(args, "max_memory_per_gpu", None)
+    if memory_budget is not None and not frozen_offload:
+        import re
+        if not re.fullmatch(r"[1-9][0-9]*(?:MiB|GiB)", memory_budget) or not torch.cuda.is_available():
+            raise ValueError("max_memory_per_gpu requires CUDA and an explicit MiB or GiB budget.")
+        kwargs["max_memory"] = {index: memory_budget for index in range(torch.cuda.device_count())}
+    if getattr(args, "load_in_4bit", False):
+        from transformers import BitsAndBytesConfig
+        compute = dtype if dtype != "auto" else (
+            torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float32)
+        kwargs["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True,
+            bnb_4bit_quant_type=getattr(args, "quantization_type", "nf4"),
+            bnb_4bit_use_double_quant=getattr(args, "double_quant", True), bnb_4bit_compute_dtype=compute)
+    model = factory.from_pretrained(weights_path or args.model_id, **kwargs)
+    if args.mode == "train" and not frozen_offload and any(str(device) in {"cpu", "disk"} for device in getattr(model, "hf_device_map", {}).values()):
+        raise RuntimeError("Differentiable training requires all backbone weights on the requested GPUs; CPU/disk weight offload was not enabled.")
+    expected = CONTINUOUS_MODELS[args.model_id]
+    if getattr(model.config, "model_type", None) != expected:
+        raise RuntimeError(f"Expected native {expected} implementation for {args.model_id}.")
+    model.eval().requires_grad_(False)
+    model.model_id = args.model_id
+    model._native_continuous_api = True
+    if frozen_offload:
+        from tools import FrozenWeightOffload
+        FrozenWeightOffload(model, "cuda:0")
+    # The same API validation runs for direct text and continuous comparisons.
+    ContinuousBackbone(model, processor, args)
+    return model, processor
+
+
+def _continuous_splice(ids, spans, placeholder):
+    """Replace nonoverlapping marker spans and retain an auxiliary-field index map."""
+    result, source, locations, cursor = [], [], {}, 0
+    for start, stop, name, count in sorted(spans):
+        if start < cursor or stop <= start or start < 0 or stop > len(ids) or count < 1:
+            raise ValueError("Invalid or overlapping continuous marker spans.")
+        result.extend(ids[cursor:start]); source.extend(range(cursor, start))
+        locations[name] = list(range(len(result), len(result) + count))
+        result.extend([placeholder] * count); source.extend([-1] * count)
+        cursor = stop
+    result.extend(ids[cursor:]); source.extend(range(cursor, len(ids)))
+    return result, source, locations
+
+
+class ContinuousBackbone:
+    """Native image handling with differentiable continuous-position injection.
+
+    slots_batch[row] maps a unique text marker to an [n, width] tensor. Markers
+    must tokenize as exact spans. Every supplied slot is injected and returned;
+    callers distinguish outgoing queries from incoming messages by marker name.
+    """
+    protocol = "native_multimodal_continuous_v1"
+
+    def __init__(self, model, processor, args=None):
+        import inspect
+        self.model, self.processor = model, processor
+        self.tokenizer = processor.tokenizer
+        self.embedding, self.head = model.get_input_embeddings(), model.get_output_embeddings()
+        self.core = getattr(model, "model", None)
+        if self.core is None or self.head is None:
+            raise RuntimeError("Native multimodal model must expose .model and its output head.")
+        self.device, self.dtype = self.embedding.weight.device, self.embedding.weight.dtype
+        self.device = getattr(model, "_offload_execution_device", self.device)
+        if self.device.type == "meta":
+            raise RuntimeError("Continuous injection requires the input embedding on an execution device.")
+        self.width = self.embedding.weight.shape[1]
+        self.text_config = getattr(model.config, "text_config", model.config)
+        self.family = getattr(model.config, "model_type", None)
+        if self.family not in {"qwen3_5", "gemma4"}:
+            raise RuntimeError("ContinuousBackbone only supports native Qwen3.5 and Gemma4 models.")
+        self.context_limit = getattr(self.text_config, "max_position_embeddings", None)
+        self.checkpointing = bool(getattr(args, "gradient_checkpointing", False))
+        self.tokenizer.padding_side = "left"
+        if self.tokenizer.pad_token_id is None:
+            raise RuntimeError("The native tokenizer must supply its own padding token.")
+        self.yes_id, self.no_id = [self._answer_id(word) for word in ("Yes", "No")]
+        processor.yes_token_id, processor.no_token_id = self.yes_id, self.no_id
+        self.placeholder = self._placeholder_id()
+        self.language = getattr(self.core, "language_model", None)
+        self.has_ple = bool(getattr(self.text_config, "hidden_size_per_layer_input", 0))
+        if self.has_ple:
+            method = getattr(self.language, "get_per_layer_inputs", None)
+            if not callable(method) or "input_ids" not in inspect.signature(method).parameters:
+                raise RuntimeError("Installed Gemma4 lacks the public token-identity PLE API required "
+                                   "to omit only continuous-position token IDs.")
+            if not callable(getattr(self.language, "project_per_layer_inputs", None)):
+                raise RuntimeError("Installed Gemma4 lacks its separate context projection PLE API.")
+
+    def _answer_id(self, word):
+        """Require the agreed answer to be one ordinary vocabulary token."""
+        ids = self.tokenizer.encode(word, add_special_tokens=False)
+        if len(ids) != 1 or ids[0] in self.tokenizer.all_special_ids:
+            raise RuntimeError(f"Native Yes/No scoring requires a single ordinary token for {word!r}.")
+        return ids[0]
+
+    def _placeholder_id(self):
+        """Choose bookkeeping text whose embedding and PLE will both be replaced."""
+        for text in ("x", ".", "the", "0"):
+            ids = self.tokenizer.encode(text, add_special_tokens=False)
+            if len(ids) == 1 and ids[0] not in self.tokenizer.all_special_ids and ids[0] < len(self.embedding.weight):
+                return ids[0]
+        raise RuntimeError("Tokenizer has no supported ordinary bookkeeping token.")
+
+    def embed_tokens(self, ids):
+        """Use the native embedding forward, including Gemma's embedding scale."""
+        ids = torch.as_tensor(ids, device=self.device, dtype=torch.long)
+        return self.embedding(ids).detach()
+
+    def provenance(self):
+        """Record the loaded implementation and the precise continuous-position rule."""
+        import transformers
+        return {"protocol": self.protocol, "model_id": getattr(self.model, "model_id", None),
+                "resolved_revision": getattr(self.model.config, "_commit_hash", None),
+                "transformers_version": transformers.__version__, "width": self.width,
+                "dtype": str(self.dtype), "model_type": self.family,
+                "continuous_ple": "zero_token_identity_keep_native_context_projection" if self.has_ple else "not_present",
+                "native_chat_template": True, "enable_thinking": False,
+                "frozen_weight_cpu_streaming": hasattr(self.model, "_frozen_weight_offloader")}
+
+    def check_length(self, length):
+        """Reject oversize input instead of truncating any patient evidence."""
+        if self.context_limit and length > self.context_limit:
+            raise RuntimeError(f"Input requires {length} positions; backbone limit is {self.context_limit}. "
+                               "No truncation was applied.")
+
+    def prepare(self, messages_batch, check_length=True):
+        """Batch the native processor once so image ownership remains native."""
+        if not messages_batch:
+            raise ValueError("A nonempty patient batch is required.")
+        image_counts = []
+        for conversation in messages_batch:
+            images = 0
+            for message in conversation:
+                content = message.get("content", [])
+                for part in content if isinstance(content, list) else []:
+                    if part.get("type") in {"video", "audio"}:
+                        raise ValueError("Clinical comparisons currently accept text and still images only.")
+                    images += int(part.get("type") == "image")
+            image_counts.append(images)
+        inputs = dict(self.processor.apply_chat_template(messages_batch, tokenize=True,
+            add_generation_prompt=True, enable_thinking=False, return_dict=True,
+            return_tensors="pt", padding=True, truncation=False))
+        if "input_ids" not in inputs or "attention_mask" not in inputs:
+            raise RuntimeError("Native processor did not return token IDs and attention masks.")
+        ids, masks = inputs["input_ids"], inputs["attention_mask"]
+        if ids.ndim != 2 or masks.shape != ids.shape or ids.shape[0] != len(messages_batch):
+            raise RuntimeError("Native processor returned inconsistent patient batch dimensions.")
+        if not bool((masks[:, -1] == 1).all()) or bool((masks[:, :-1] > masks[:, 1:]).any()):
+            raise RuntimeError("Native prompts must be left padded with a final active answer position.")
+        image_id = getattr(self.model.config, "image_token_id", None)
+        if image_id is None:
+            image_id = getattr(self.model.config, "image_token_index", None)
+        if image_id is not None:
+            for row, expected in enumerate(image_counts):
+                actual = int(((ids[row] == image_id) & masks[row].bool()).sum())
+                if bool(expected) != bool(actual):
+                    raise RuntimeError("Native image placeholders do not match the patient's image ownership.")
+        if check_length:
+            self.check_length(ids.shape[1])
+        return {key: value.to(device=self.device) if isinstance(value, torch.Tensor) else value
+                for key, value in inputs.items()}, image_counts
+
+    def _prepare_slots(self, inputs, slots_batch):
+        """Splice marker spans and every token-aligned processor field together."""
+        ids, masks = inputs["input_ids"], inputs["attention_mask"]
+        if len(slots_batch) != len(ids):
+            raise ValueError("Supply one slot dictionary per patient.")
+        rows, maps, locations = [], [], []
+        for row, slots in enumerate(slots_batch):
+            active = ids[row][masks[row].bool()].tolist()
+            spans = []
+            for marker, value in slots.items():
+                if not isinstance(marker, str) or not marker:
+                    raise ValueError("Continuous markers must be nonempty strings.")
+                if not isinstance(value, torch.Tensor) or value.ndim != 2 or value.shape[1] != self.width or len(value) < 1:
+                    raise ValueError("Every continuous value must be a nonempty [positions, hidden_width] tensor.")
+                if not bool(torch.isfinite(value).all()):
+                    raise ValueError("Continuous input contains NaN or infinity.")
+                needle = self.tokenizer.encode(marker, add_special_tokens=False)
+                if not needle or any(token in self.tokenizer.all_special_ids for token in needle):
+                    raise ValueError("Continuous markers must tokenize as ordinary text.")
+                starts = [start for start in range(len(active) - len(needle) + 1)
+                          if active[start:start + len(needle)] == needle]
+                if len(starts) != 1:
+                    raise ValueError(f"Continuous marker {marker!r} must occur as exactly one token span; "
+                                     "place whitespace around markers and avoid their text in patient data.")
+                spans.append((starts[0], starts[0] + len(needle), marker, len(value)))
+            new_ids, source, positions = _continuous_splice(active, spans, self.placeholder)
+            rows.append(new_ids); maps.append(source); locations.append(positions)
+        length = max(map(len, rows))
+        self.check_length(length)
+        result = {}
+        for key, value in inputs.items():
+            if key == "position_ids":
+                continue  # Native positions must be recomputed after changing sequence lengths.
+            if isinstance(value, torch.Tensor) and value.ndim == 2 and value.shape == ids.shape:
+                field = []
+                for row, source in enumerate(maps):
+                    old = value[row][masks[row].bool()].tolist()
+                    new = rows[row] if key == "input_ids" else (
+                        [1] * len(source) if key == "attention_mask" else [old[i] if i >= 0 else 0 for i in source])
+                    pad = self.tokenizer.pad_token_id if key == "input_ids" else 0
+                    field.append([pad] * (length - len(new)) + new)
+                result[key] = torch.tensor(field, device=value.device, dtype=value.dtype)
+            else:
+                result[key] = value
+        for row, positions in enumerate(locations):
+            left = length - len(rows[row])
+            locations[row] = {name: [p + left for p in where] for name, where in positions.items()}
+        if self.family == "gemma4":
+            result["position_ids"] = (result["attention_mask"].cumsum(-1) - 1).clamp_min(0)
+        return result, locations
+
+    def _run(self, inputs, locations, slots_batch, return_features=False, use_cache=False, past_key_values=None, skip_head=False):
+        """Keep hooks active for each forward, including checkpoint recomputation."""
+        from types import MethodType
+        if getattr(self.model, "_continuous_injection_active", False):
+            raise RuntimeError("Concurrent continuous forwards on the same model are unsupported.")
+        self.model._continuous_injection_active = True
+        mask = torch.zeros_like(inputs["input_ids"], dtype=torch.bool)
+        for row, positions in enumerate(locations):
+            for where in positions.values():
+                mask[row, where] = True
+        called = []
+        def inject(module, arguments, output):
+            if output.ndim != 3 or output.shape[:2] != mask.shape or called:
+                raise RuntimeError("Native input embedding hook did not receive one complete patient batch.")
+            called.append(True)
+            result = output.clone()
+            for row, positions in enumerate(locations):
+                for name, where in positions.items():
+                    result[row, where] = slots_batch[row][name].to(result)
+            return result
+        hook = None
+        original, had_override, ple_calls = None, False, []
+        try:
+            hook = self.embedding.register_forward_hook(inject)
+            if self.has_ple:
+                original = self.language.get_per_layer_inputs
+                had_override = "get_per_layer_inputs" in self.language.__dict__
+                def token_ple(owner, input_ids, inputs_embeds=None):
+                    if input_ids is None:
+                        raise RuntimeError("Reverse token lookup is prohibited for continuous inputs. "
+                                           "Installed Gemma4 must retain real token IDs for its PLE lookup.")
+                    values = original(input_ids, inputs_embeds)
+                    if values.ndim != 4 or values.shape[:2] != mask.shape:
+                        raise RuntimeError("Unexpected native per-layer token embedding shape.")
+                    ple_calls.append(True)
+                    return values.masked_fill(mask.to(values.device)[..., None, None], 0)
+                self.language.get_per_layer_inputs = MethodType(token_ple, self.language)
+            native_options = {"use_cache": use_cache, "return_dict": True}
+            if past_key_values is not None:
+                native_options["past_key_values"] = past_key_values
+            if self.family == "gemma4":
+                native_options["logits_to_keep"] = 0  # Retain states needed for every query position.
+            outputs = self.core(**inputs, **native_options)
+            hidden = getattr(outputs, "last_hidden_state", None)
+            if not called or hidden is None or hidden.shape[:2] != mask.shape:
+                raise RuntimeError("Native model must return every sequence position without tail slicing.")
+            if self.has_ple and not ple_calls:
+                raise RuntimeError("Installed Gemma4 bypassed its public token PLE API; continuous rule not applied.")
+            # Left padding guarantees that the final state precedes the answer token.
+            head_dtype = self.head.weight.dtype if self.head.weight.is_floating_point() else hidden.dtype
+            head_device = self.device if hasattr(self.model, "_frozen_weight_offloader") else self.head.weight.device
+            logits = None if skip_head else self.head(hidden[:, -1].to(device=head_device, dtype=head_dtype))
+            cap = getattr(self.text_config, "final_logit_softcapping", None)
+            if cap is not None and logits is not None:
+                if cap <= 0:
+                    raise RuntimeError("Invalid native final logit softcapping value.")
+                logits = torch.tanh(logits / cap) * cap
+            selected = [hidden[row, where].to(self.device) for row, positions in enumerate(locations)
+                        for where in positions.values()]
+            if return_features:
+                return {"answer_logits": logits.float() if logits is not None else None, "hidden": hidden,
+                        "cache": getattr(outputs, "past_key_values", None),
+                        "query_states": [dict(zip(row, selected[sum(len(p) for p in locations[:i]):sum(len(p) for p in locations[:i+1])]))
+                                         for i, row in enumerate(locations)]}
+            return (logits.float(), *selected)
+        finally:
+            if hook is not None:
+                hook.remove()
+            if original is not None:
+                if had_override:
+                    self.language.get_per_layer_inputs = original
+                else:
+                    delattr(self.language, "get_per_layer_inputs")
+            self.model._continuous_injection_active = False
+
+    def forward(self, messages_batch, slots_batch):
+        """Return outgoing states and full vocabulary answer logits without decoding."""
+        if len(messages_batch) != len(slots_batch):
+            raise ValueError("Supply one slot dictionary per patient.")
+        for conversation, slots in zip(messages_batch, slots_batch):
+            text = []
+            for message in conversation:
+                content = message.get("content", "")
+                text.extend([content] if isinstance(content, str) else
+                            [part.get("text", "") for part in content if part.get("type") == "text"])
+            for marker in slots:
+                if not isinstance(marker, str) or not marker or sum(part.count(marker) for part in text) != 1:
+                    raise ValueError("Every continuous marker must occur exactly once in the patient's chat text.")
+        inputs, images = self.prepare(messages_batch, check_length=False)
+        inputs, locations = self._prepare_slots(inputs, slots_batch)
+        values = [value for slots in slots_batch for value in slots.values()]
+        def run(*current):
+            iterator = iter(current)
+            slots = [{name: next(iterator) for name in row} for row in slots_batch]
+            return self._run(inputs, locations, slots)
+        if self.checkpointing and torch.is_grad_enabled() and any(value.requires_grad for value in values):
+            from torch.utils.checkpoint import checkpoint
+            outputs = checkpoint(run, *values, use_reentrant=False)
+        else:
+            outputs = run(*values)
+        logits, selected = outputs[0], iter(outputs[1:])
+        if not bool(torch.isfinite(logits).all()):
+            raise RuntimeError("Native answer logits contain NaN or infinity.")
+        states = [{name: next(selected) for name in row} for row in locations]
+        if any(not bool(torch.isfinite(value).all()) for row in states for value in row.values()):
+            raise RuntimeError("Native continuous states contain NaN or infinity.")
+        counts = [{"input_tokens": int(inputs["attention_mask"][row].sum()),
+                   "continuous_positions": sum(map(len, positions.values())),
+                   "latent_input_tokens": sum(map(len, positions.values())),
+                   "input_images": images[row], "generated_text_tokens": 0}
+                  for row, positions in enumerate(locations)]
+        return {"query_states": states, "answer_logits": logits, "counts": counts}
+
+
+def _record_native_generation_usage(model, bridge, inputs, images, outputs):
+    """Count native generated positions up to the first stop token per patient."""
+    generated = outputs[:, inputs["input_ids"].shape[1]:].detach().cpu().tolist()
+    eos = getattr(model.generation_config, "eos_token_id", None)
+    stops = set(eos if isinstance(eos, (list, tuple)) else [eos]) - {None}
+    special = set(bridge.tokenizer.all_special_ids)
+    usage = []
+    for row, tokens in enumerate(generated):
+        stop = next((i + 1 for i, token in enumerate(tokens) if token in stops), len(tokens))
+        active = tokens[:stop]
+        usage.append({"input_positions": int(inputs["attention_mask"][row].sum()),
+                      "generated_positions": len(active),
+                      "generated_text_tokens": sum(token not in special for token in active),
+                      "latent_positions": 0, "input_images": images[row]})
+    model._last_native_usage = usage

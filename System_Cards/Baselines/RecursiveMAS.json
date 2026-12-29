@@ -1,0 +1,124 @@
+{
+  "schema_version": 5,
+  "description": "Clinical adaptation using modality experts and the declared native baseline tools.",
+  "execution_mode": "latent_baseline",
+  "method": "recursivemas",
+  "baseline": {
+    "latent_steps": 80,
+    "recursive_rounds": 3
+  },
+  "training": {
+    "recursive_inner": {
+      "epochs": 1,
+      "batch_size": 2,
+      "gradient_accumulation_steps": 1,
+      "learning_rate": 0.0005,
+      "weight_decay": 0.0,
+      "warmup_steps": 10,
+      "betas": [
+        0.9,
+        0.95
+      ],
+      "cosine_weight": 1.0,
+      "mse_weight": 0.0,
+      "scheduler": "cosine"
+    },
+    "recursive_outer": {
+      "epochs": 1,
+      "batch_size": 2,
+      "gradient_accumulation_steps": 1,
+      "learning_rate": 0.0005,
+      "weight_decay": 0.0,
+      "warmup_steps": 10,
+      "betas": [
+        0.9,
+        0.95
+      ],
+      "scheduler": "cosine"
+    }
+  },
+  "provenance": {
+    "clinical_roles": "One expert per modality; no planner, critic or solver roles.",
+    "final_prediction": "Reasoning before Answer: only for LatCom; direct Yes/No scoring for the other methods.",
+    "source": "Uploaded official source ZIP",
+    "teacher": "Frozen same backbone; label-free plans for Interlat and RecursiveMAS. LatCom rationale targets use training evidence and known training outcomes only.",
+    "data_retention": "All selected training examples and final partial batches are retained. No raw input truncation.",
+    "method_adaptation": "Published inner/outer adapters and full trajectories; frozen same-backbone modality plans replace the released role-specific teacher data; final answer CE is binary clinical supervision.",
+    "optimization_source": "Official train/README.md: inner and outer LR 5e-4, cosine, 10 warmup steps. Approved clinical budget: one complete epoch per stage, with one optimizer update per logical batch of 2 patients, including the final partial batch. The released fixed 20000-update budget is not used."
+  },
+  "name": "RecursiveMAS",
+  "layouts": {
+    "mimic": {
+      "agents": [
+        {
+          "id": "ehr",
+          "data_access": {
+            "ehr": "all"
+          },
+          "tools": [
+            "recursive_inner",
+            "recursive_outer"
+          ]
+        },
+        {
+          "id": "cxr",
+          "data_access": {
+            "cxr": "all"
+          },
+          "tools": [
+            "recursive_inner",
+            "recursive_outer"
+          ]
+        },
+        {
+          "id": "rr",
+          "data_access": {
+            "rr": "all"
+          },
+          "tools": [
+            "recursive_inner",
+            "recursive_outer"
+          ]
+        },
+        {
+          "id": "ps",
+          "data_access": {
+            "ps": "all"
+          },
+          "tools": [
+            "recursive_inner",
+            "recursive_outer",
+            "predict"
+          ]
+        }
+      ],
+      "name": "RecursiveMAS_mimic"
+    },
+    "ehr_dx": {
+      "agents": [
+        {
+          "id": "ehr",
+          "data_access": {
+            "ehr": "all"
+          },
+          "tools": [
+            "recursive_inner",
+            "recursive_outer"
+          ]
+        },
+        {
+          "id": "dx",
+          "data_access": {
+            "dx": "all"
+          },
+          "tools": [
+            "recursive_inner",
+            "recursive_outer",
+            "predict"
+          ]
+        }
+      ],
+      "name": "RecursiveMAS_ehr_dx"
+    }
+  }
+}

@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Review and rebalance pending experiments between Shamout and regular QoS."""
+from __future__ import annotations
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+REBALANCE_MIN_GAIN_SECONDS = 300
+SUCCESS = {"COMPLETED"}
+FAILED = {"FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED", "SPECIAL_EXIT", "BLOCKED"}
+
+def now() -> str:
+    """Use UTC timestamps in machine-readable pipeline state."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def execute(argv: list[str]) -> subprocess.CompletedProcess:
+    """Run Slurm commands as argument lists and preserve their errors."""
+    prefix = {"sbatch": "SBATCH_", "squeue": "SQUEUE_", "sacct": "SACCT_"}.get(argv[0])
+    env = {key: value for key, value in os.environ.items() if not prefix or not key.startswith(prefix)}
+    return subprocess.run(argv, text=True, capture_output=True, timeout=60, env=env)
+
+
+def atomic_json(path: Path, value: dict) -> None:
+    """Keep a recoverable state file after each scheduler action."""
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(value, indent=2) + "\n")
+    temp.replace(path)
+
+
+def normalize_state(value: str) -> str:
+    """Discard Slurm's display suffixes without losing the terminal state."""
+    return value.strip().split(" ", 1)[0].rstrip("+")
+
+
+def read_json(path):
+    """Read exact saved configuration or state."""
+    return json.loads(Path(path).read_text())
+
+
+@contextmanager
+def state_lock(directory):
+    """Serialize queue edits made by either submission entry point."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "state.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def gpu_job_arguments(node, pool, config, script):
+    """Use identical resource requests for real submission and queue estimates."""
+    stdout, stderr = script.with_suffix(".out"), script.with_suffix(".err")
+    argv = ["sbatch", "--parsable", "--kill-on-invalid-dep=yes", "--no-requeue", "--nodes=1", "--ntasks=1",
+            "--account=" + config["account"], "--partition=" + config["gpu_partition"],
+            "--gres=gpu:" + config["gres_type"] + ":" + str(node["gpus"]),
+            "--cpus-per-task=" + str(node.get("cpus", 8 * node["gpus"])), "--mem=" + str(node.get("host_memory_gb", 96 * node["gpus"])) + "G",
+            "--time=" + config["time"], "--job-name=ag_" + node["name"],
+            "--chdir=" + node["cwd"], "--output=" + str(stdout), "--error=" + str(stderr)]
+    if config.get("constraint"):
+        argv.append("--constraint=" + config["constraint"])
+    if config["pools"][pool]["qos"]:
+        argv.append("--qos=" + config["pools"][pool]["qos"])
+    argv.append(str(script))
+    return argv
+
+
+def gpu_units(value):
+    matches = re.findall(r"(?:gres/)?gpu(?::[A-Za-z0-9_.-]+)?:(\d+)", value)
+    if not matches and value.strip() not in {"", "N/A", "(null)", "None"}:
+        raise ValueError("Cannot interpret requested GPUs: " + value)
+    return sum(map(int, matches))
+
+
+def live_queue(config):
+    """Read only the current user's jobs, including requested GPU units."""
+    user = os.environ.get("USER")
+    if not user:
+        raise RuntimeError("USER is unset; cannot inspect owned queue jobs.")
+    result = execute(["squeue", "--noheader", "--user", user, "--partition", config["gpu_partition"],
+                      "--array", "--states=PENDING,RUNNING,SUSPENDED,COMPLETING,CONFIGURING",
+                      "--format=%i|%q|%T|%S|%R|%b|%j"])
+    if result.returncode:
+        raise RuntimeError("Cannot read queues: " + result.stderr.strip())
+    jobs = {}
+    for line in result.stdout.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) != 7:
+            raise RuntimeError("Unrecognized queue row: " + line)
+        job, qos, status, start, reason, gres, name = parts
+        reason = reason.strip("()")
+        jobs[job] = {"job_id": job, "qos": qos, "state": normalize_state(status), "start": start,
+                     "reason": reason, "gpus": gpu_units(gres), "name": name,
+                     "pool": "shamout" if qos == config["pools"]["shamout"]["qos"] else "regular"}
+    return jobs
+
+
+def timestamp(value):
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def estimate_queue_start(node, pool, config, directory):
+    """Ask Slurm about an unchanged resource profile without submitting a job."""
+    argv = gpu_job_arguments(node, pool, config, Path(directory) / "estimate.sh")[:-1]
+    argv.remove("--parsable")
+    result = execute([argv[0], "--test-only", *argv[1:], "--wrap=true"])
+    output = result.stdout + "\n" + result.stderr
+    match = re.search(r"\bto start at\s+(\d{4}-\d{2}-\d{2}[T ][0-9:.+\-Z]+)", output)
+    start = match[1] if match else None
+    epoch = timestamp(start)
+    return {"available": result.returncode == 0 and epoch is not None,
+            "start": start, "epoch": epoch, "message": output.strip()[-1500:]}
+
+
+def queue_usage(snapshot, include_pending=True):
+    use = {"shamout": 0, "regular": 0}
+    for job in snapshot.values():
+        if not include_pending and job["state"] == "PENDING":
+            continue
+        use[job["pool"]] += job["gpus"]
+    return use
+
+
+def move_benefit(job, estimate, minimum_gain):
+    if not estimate["available"]:
+        return None
+    before = timestamp(job["start"])
+    if before is None:
+        if job["reason"] not in {"Priority", "Resources"} and not job["reason"].startswith("QOS"):
+            return None
+        return {"seconds_saved": None, "reason": "Destination has a start estimate; current queue has no estimate (" + job["reason"] + ")."}
+    gain = before - estimate["epoch"]
+    if gain < minimum_gain:
+        return None
+    return {"seconds_saved": int(gain), "reason": "Earlier estimated start with the same GPU, memory and time request."}
+
+
+def balance_plan(state, snapshot, estimates, minimum_gain, observed_at=None):
+    """Allocate pending moves within both caps, including unrelated user jobs."""
+    config = state["config"]
+    direct = config.get("protocol") == "direct_slurm_dag_v1"
+    used = queue_usage(snapshot, include_pending=not direct)
+    candidates, skipped = [], []
+    observed_at = time.time() if observed_at is None else observed_at
+    for node in state["nodes"].values():
+        job = snapshot.get(node.get("job_id"))
+        if not job or job["state"] != "PENDING" or node["state"] in SUCCESS | FAILED:
+            continue
+        if job["name"] != "ag_" + node["name"] or job["gpus"] != node["gpus"]:
+            skipped.append({"job_id": job["job_id"], "reason": "Live job identity or GPU request differs from saved experiment."})
+            continue
+        destination = "regular" if job["pool"] == "shamout" else "shamout"
+        if destination not in node.get("allowed_pools", ["shamout", "regular"]):
+            continue
+        if observed_at - node.get("last_queue_move_epoch", 0) < 600:
+            skipped.append({"job_id": job["job_id"], "reason": "Ten minute cooldown after the previous queue move."})
+            continue
+        if job["reason"].startswith(("JobHeld", "Dependency", "Invalid", "Bad", "Reservation")):
+            skipped.append({"job_id": job["job_id"], "reason": "Pending reason requires attention: " + job["reason"]})
+            continue
+        estimate = estimates.get((node["name"], destination), {"available": False})
+        benefit = move_benefit(job, estimate, minimum_gain)
+        if benefit is None:
+            skipped.append({"job_id": job["job_id"], "reason": "No sufficiently earlier destination estimate."})
+            continue
+        candidates.append({"node": node["name"], "job_id": job["job_id"], "label": node["label"],
+                           "from": job["pool"], "to": destination, "gpus": node["gpus"],
+                           "current_estimated_start": job["start"], "destination_estimated_start": estimate["start"], **benefit})
+    candidates.sort(key=lambda m: (-(m["seconds_saved"] if m["seconds_saved"] is not None else 0),
+                                   m["to"] != "shamout", -m["gpus"], m["job_id"]))
+    moves = []
+    for move in candidates:
+        if used[move["to"]] + move["gpus"] > config["pools"][move["to"]]["gpu_limit"]:
+            skipped.append({"job_id": move["job_id"], "reason": "Destination GPU budget is already reserved."})
+            continue
+        if not direct:
+            used[move["from"]] -= move["gpus"]
+        used[move["to"]] += move["gpus"]
+        moves.append(move)
+    return {"moves": moves, "skipped": skipped, "reserved_gpus_before": queue_usage(snapshot, include_pending=not direct), "reserved_gpus_after": used,
+            "gpu_limits": {p: v["gpu_limit"] for p, v in config["pools"].items()},
+            "capacity_basis": "running requests; Slurm enforces concurrency" if direct else "running and pending reservations",
+            "estimates_are_guarantees": False, "running_jobs_moved": 0}
+
+
+def job_details(job_id):
+    result = execute(["scontrol", "--oneliner", "show", "job", job_id])
+    if result.returncode:
+        raise RuntimeError("Cannot verify job " + job_id + ": " + result.stderr.strip())
+    return dict(re.findall(r"(?:^|\s)([A-Za-z][A-Za-z0-9_]*)=([^\s]*)", result.stdout))
+
+
+def check_owned_pending(node, details):
+    if (details.get("JobId") != node["job_id"] or details.get("JobName") != "ag_" + node["name"]
+            or details.get("UserId", "").split("(", 1)[0] != os.environ.get("USER")):
+        raise RuntimeError("Live job ownership or identity differs from the saved experiment.")
+    return details.get("JobState") == "PENDING"
+
+
+def reconcile_queue_moves(state):
+    """Recover the actual QoS after an interrupted or ambiguous update."""
+    for node in state["nodes"].values():
+        move = node.get("queue_move_intent")
+        if not move:
+            continue
+        if node["state"] in SUCCESS | FAILED:
+            node.pop("queue_move_intent")
+            continue
+        try:
+            details = job_details(node["job_id"])
+        except RuntimeError:
+            result = execute(["sacct", "--noheader", "--parsable2", "--jobs", node["job_id"],
+                              "--format=JobIDRaw,JobName%64,User,State%40"])
+            terminal = None
+            if not result.returncode:
+                for line in result.stdout.splitlines():
+                    fields = line.split("|")
+                    if len(fields) >= 4 and fields[:3] == [node["job_id"], "ag_" + node["name"], os.environ.get("USER")]:
+                        status = normalize_state(fields[3])
+                        if status in SUCCESS | FAILED:
+                            terminal = status
+            if terminal is None:
+                raise
+            node["state"] = terminal
+            node.pop("queue_move_intent")
+            state["events"].append({"time": now(), "type": "queue_move_job_finished", "job_id": node["job_id"], "state": terminal})
+            continue
+        if (details.get("JobId") != node["job_id"] or details.get("JobName") != "ag_" + node["name"]
+                or details.get("UserId", "").split("(", 1)[0] != os.environ.get("USER")):
+            raise RuntimeError("Cannot reconcile queue move: live job identity differs.")
+        node["pool"] = "shamout" if details.get("QOS") == state["config"]["pools"]["shamout"]["qos"] else "regular"
+        state["events"].append({"time": now(), "type": "queue_move_reconciled", "job_id": node["job_id"], "pool": node["pool"]})
+        node.pop("queue_move_intent")
+
+
+def rebalance(directory, apply=False, minimum_gain=REBALANCE_MIN_GAIN_SECONDS):
+    directory = Path(directory).resolve()
+    if not (directory / "state.json").is_file():
+        raise FileNotFoundError("No saved experiments found. Submit either shell script first.")
+    with state_lock(directory):
+        state = read_json(directory / "state.json")
+        if apply:
+            reconcile_queue_moves(state)
+            atomic_json(directory / "state.json", state)
+        snapshot = live_queue(state["config"])
+        estimates, cache = {}, {}
+        for node in state["nodes"].values():
+            job = snapshot.get(node.get("job_id"))
+            if not job or job["state"] != "PENDING" or node["state"] in SUCCESS | FAILED:
+                continue
+            target = "regular" if job["pool"] == "shamout" else "shamout"
+            profile = (target, node["gpus"], node.get("cpus"), node.get("host_memory_gb"))
+            if profile not in cache:
+                cache[profile] = estimate_queue_start(node, target, state["config"], directory)
+            estimates[node["name"], target] = cache[profile]
+        report = balance_plan(state, snapshot, estimates, minimum_gain)
+        report.update(applied=[], preview=not apply, estimate_profiles=[{"pool": key[0], "gpus": key[1], **value} for key, value in cache.items()])
+        if apply:
+            for proposal in report["moves"]:
+                # Refresh estimates and capacities for each action, not just the preview.
+                live = live_queue(state["config"])
+                # Reserve space for earlier moves that have not started yet.
+                capacity_live = {key: dict(value) for key, value in live.items()}
+                for previous in report["applied"]:
+                    row = capacity_live.get(previous["job_id"])
+                    if row and row["state"] == "PENDING":
+                        row["state"] = "CONFIGURING"
+                node = state["nodes"][proposal["node"]]
+                estimate = estimate_queue_start(node, proposal["to"], state["config"], directory)
+                fresh = balance_plan({**state, "nodes": {node["name"]: node}}, capacity_live,
+                                     {(node["name"], proposal["to"]): estimate}, minimum_gain)
+                if not fresh["moves"] or fresh["moves"][0]["to"] != proposal["to"]:
+                    continue
+                details = job_details(node["job_id"])
+                if not check_owned_pending(node, details):
+                    continue
+                live_pool = "shamout" if details.get("QOS") == state["config"]["pools"]["shamout"]["qos"] else "regular"
+                if live_pool != proposal["from"]:
+                    continue
+                node["queue_move_intent"] = {"from": proposal["from"], "to": proposal["to"], "created_at": now()}
+                atomic_json(directory / "state.json", state)
+                result = execute(["scontrol", "update", "JobId=" + node["job_id"], "QOS=" + state["config"]["pools"][proposal["to"]]["qos"]])
+                # Preserve the intent until live QoS is verified, even on errors/timeouts.
+                reconcile_queue_moves(state)
+                if node["pool"] == proposal["to"]:
+                    node["last_queue_move_epoch"] = time.time()
+                    record = {"time": now(), "type": "queue_move", **fresh["moves"][0]}
+                    report["applied"].append(record)
+                    state["events"].append(record)
+                atomic_json(directory / "state.json", state)
+                if result.returncode:
+                    raise RuntimeError("Slurm rejected the QoS update; no job was cancelled or resubmitted: " + result.stderr.strip())
+                if node["pool"] != proposal["to"]:
+                    raise RuntimeError("Slurm did not retain the requested QoS; inspect job " + node["job_id"])
+        return report
+
+
+def rebalance_main(argv=None):
+    parser = argparse.ArgumentParser(description="Compare pending jobs across Shamout and regular; preserve running jobs and job IDs.")
+    parser.add_argument("--state-dir", type=Path, default=ROOT / "results/experiment_submissions")
+    parser.add_argument("--apply", action="store_true", help="Apply verified pending-job QoS changes; default is preview only.")
+    parser.add_argument("--minimum-gain-minutes", type=float, default=REBALANCE_MIN_GAIN_SECONDS / 60)
+    args = parser.parse_args(argv)
+    if not 0 <= args.minimum_gain_minutes < 100000:
+        parser.error("Minimum gain must be a finite nonnegative number of minutes.")
+    print(json.dumps(rebalance(args.state_dir, args.apply, args.minimum_gain_minutes * 60), indent=2), flush=True)
+    return 0
+
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(rebalance_main())
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"Queue review stopped: {error}", file=sys.stderr)
+        raise SystemExit(1)

@@ -1,0 +1,248 @@
+{
+  "schema_version": 3,
+  "description": "Existing TextMAS tool communication with modality named agents and direct final Yes/No scoring; no generated assessment before prediction.",
+  "execution_mode": "schedule",
+  "communication": "text",
+  "schedule_repeats": 3,
+  "early_consensus": true,
+  "aggregation": "mean",
+  "provenance": {
+    "implementation": "existing card based tools",
+    "final_prediction": "direct Yes/No",
+    "source": "existing TextMAS runtime",
+    "backbone_results_reused": false
+  },
+  "name": "TextMAS",
+  "layouts": {
+    "mimic": {
+      "agents": [
+        {
+          "id": "ehr",
+          "tools": [
+            "summarize",
+            "query",
+            "answer",
+            "delegate",
+            "predict"
+          ],
+          "data_access": {
+            "ehr": "all"
+          },
+          "initial_reads": [
+            "ehr"
+          ],
+          "max_rounds": 3,
+          "generation": {
+            "do_sample": true,
+            "temperature": 0.6,
+            "max_new_tokens": 512
+          },
+          "system_access": "local",
+          "missingness_access": true,
+          "memory_access": true
+        },
+        {
+          "id": "cxr",
+          "tools": [
+            "summarize",
+            "query",
+            "answer",
+            "delegate",
+            "predict"
+          ],
+          "data_access": {
+            "cxr": "all"
+          },
+          "initial_reads": [
+            "cxr"
+          ],
+          "max_rounds": 3,
+          "generation": {
+            "do_sample": true,
+            "temperature": 0.8,
+            "max_new_tokens": 512
+          },
+          "system_access": "local",
+          "missingness_access": true,
+          "memory_access": true
+        },
+        {
+          "id": "rr",
+          "tools": [
+            "summarize",
+            "query",
+            "answer",
+            "delegate",
+            "predict"
+          ],
+          "data_access": {
+            "rr": "all"
+          },
+          "initial_reads": [
+            "rr"
+          ],
+          "max_rounds": 3,
+          "generation": {
+            "do_sample": true,
+            "temperature": 1.0,
+            "max_new_tokens": 512
+          },
+          "system_access": "local",
+          "missingness_access": true,
+          "memory_access": true
+        },
+        {
+          "id": "ps",
+          "tools": [
+            "summarize",
+            "query",
+            "answer",
+            "delegate",
+            "predict"
+          ],
+          "data_access": {
+            "ps": "all"
+          },
+          "initial_reads": [
+            "ps"
+          ],
+          "max_rounds": 3,
+          "generation": {
+            "do_sample": true,
+            "temperature": 1.2,
+            "max_new_tokens": 512
+          },
+          "system_access": "local",
+          "missingness_access": true,
+          "memory_access": true
+        }
+      ],
+      "edges": [
+        [
+          "ehr",
+          "cxr"
+        ],
+        [
+          "ehr",
+          "rr"
+        ],
+        [
+          "ehr",
+          "ps"
+        ],
+        [
+          "cxr",
+          "ehr"
+        ],
+        [
+          "cxr",
+          "rr"
+        ],
+        [
+          "cxr",
+          "ps"
+        ],
+        [
+          "rr",
+          "ehr"
+        ],
+        [
+          "rr",
+          "cxr"
+        ],
+        [
+          "rr",
+          "ps"
+        ],
+        [
+          "ps",
+          "ehr"
+        ],
+        [
+          "ps",
+          "cxr"
+        ],
+        [
+          "ps",
+          "rr"
+        ]
+      ],
+      "name": "TextMAS_mimic",
+      "schedule": [
+        "ehr",
+        "cxr",
+        "rr",
+        "ps"
+      ]
+    },
+    "ehr_dx": {
+      "agents": [
+        {
+          "id": "ehr",
+          "tools": [
+            "summarize",
+            "query",
+            "answer",
+            "delegate",
+            "predict"
+          ],
+          "data_access": {
+            "ehr": "all"
+          },
+          "initial_reads": [
+            "ehr"
+          ],
+          "max_rounds": 3,
+          "generation": {
+            "do_sample": true,
+            "temperature": 0.6,
+            "max_new_tokens": 512
+          },
+          "system_access": "local",
+          "missingness_access": true,
+          "memory_access": true
+        },
+        {
+          "id": "dx",
+          "tools": [
+            "summarize",
+            "query",
+            "answer",
+            "delegate",
+            "predict"
+          ],
+          "data_access": {
+            "dx": "all"
+          },
+          "initial_reads": [
+            "dx"
+          ],
+          "max_rounds": 3,
+          "generation": {
+            "do_sample": true,
+            "temperature": 0.8,
+            "max_new_tokens": 512
+          },
+          "system_access": "local",
+          "missingness_access": true,
+          "memory_access": true
+        }
+      ],
+      "edges": [
+        [
+          "ehr",
+          "dx"
+        ],
+        [
+          "dx",
+          "ehr"
+        ]
+      ],
+      "name": "TextMAS_ehr_dx",
+      "schedule": [
+        "ehr",
+        "dx"
+      ]
+    }
+  }
+}

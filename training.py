@@ -1,4 +1,4 @@
-"""Supervised information-flow training and validation-only trial selection."""
+"""Proposal training, baseline training phases and validation selection."""
 import argparse
 import hashlib
 import json
@@ -7,14 +7,63 @@ import os
 from pathlib import Path
 import random
 from uuid import uuid4
-
 import numpy as np
 import torch
 import torch.nn.functional as F
 from sklearn.metrics import roc_auc_score
 from tqdm import tqdm
-from data_utils import LABEL_KEYS
+from data.data_utils import LABEL_KEYS, diagnosis_mapping_sha256
+import itertools
+from data.data_utils import PROBABILITY_KEYS
+from tools import (ANSWER, PLAN, TEACHER, NativeEngine, messages, sample_key, signature,
+                   checkpoint_info, artifact)
+import sqlite3
+from urllib.parse import quote
 
+
+LOWER = 0.00015
+
+UPPER = 0.0006
+
+COUNT = 5
+
+def sample_rates(distribution: str, sampling_seed: int) -> list[float]:
+    """Use an independent sampling RNG, never a training seed or variant name."""
+    rng = random.Random(sampling_seed)
+    if distribution == "uniform":
+        return [rng.uniform(LOWER, UPPER) for _ in range(COUNT)]
+    if distribution == "log_uniform":
+        return [math.exp(rng.uniform(math.log(LOWER), math.log(UPPER))) for _ in range(COUNT)]
+    raise ValueError(f"Unknown sampling distribution: {distribution}")
+
+def load_rates(path: str | Path) -> list[float]:
+    """Validate a frozen set before consuming it in any variant's sweep."""
+    payload = json.loads(Path(path).read_text())
+    if payload.get("schema_version") != 1 or payload.get("lower") != LOWER or payload.get("upper") != UPPER:
+        raise ValueError("Shared LR manifest has unexpected bounds or schema")
+    rates = payload["learning_rates"]
+    expected = sample_rates(payload["distribution"], payload["sampling_seed"])
+    if rates != expected or len(rates) != COUNT or not all(LOWER <= lr <= UPPER for lr in rates):
+        raise ValueError("Shared LR manifest is inconsistent with its recorded sampling settings")
+    canonical = json.dumps(rates, separators=(",", ":")).encode()
+    if hashlib.sha256(canonical).hexdigest() != payload["learning_rates_sha256"]:
+        raise ValueError("Shared LR manifest checksum is inconsistent")
+    return rates
+
+def freeze(path: Path, distribution: str, sampling_seed: int) -> dict:
+    """Create once; never redraw or overwrite an existing set."""
+    rates = sample_rates(distribution, sampling_seed)
+    payload = {
+        "schema_version": 1, "distribution": distribution, "sampling_seed": sampling_seed,
+        "lower": LOWER, "upper": UPPER, "learning_rates": rates,
+        "learning_rates_sha256": hashlib.sha256(json.dumps(rates, separators=(",", ":")).encode()).hexdigest(),
+        "training_seeds": [42, 77, 273],
+        "scope": "Exactly this LR list must be reused for all proposal variants and ablations",
+    }
+    with path.open("x") as handle:
+        handle.write(json.dumps(payload, indent=2) + "\n")
+    load_rates(path)
+    return payload
 
 def save_json(path, value):
     path = Path(path)
@@ -40,18 +89,15 @@ def checkpoint_path(value):
     return path.resolve()
 
 
-def read_checkpoint(value):
-    path = checkpoint_path(value)
-    saved = torch.load(path, map_location="cpu", weights_only=True)
-    if saved.get("protocol") != "latent_information_flow_v1":
-        raise ValueError(f"Not a supported latent checkpoint: {path}")
-    return saved
-
-
 def load_training_metadata(args):
     value = getattr(args, "latent_checkpoint", None) or getattr(args, "resume_from_checkpoint", None)
     if value:
-        return read_checkpoint(value)["metadata"]
+        if getattr(args, "resolved_system_card", {}).get("execution_mode") == "latent_baseline":
+            from tools import checkpoint_info
+            return checkpoint_info(value)["metadata"]
+        if getattr(args, "resolved_system_card", {}).get("execution_mode") == "communication_vectors":
+            return read_vector_checkpoint(value)["metadata"]
+        raise ValueError("Use a current proposal or baseline checkpoint.")
     raise ValueError("This source snapshot has no agent SFT trainer. Supply a latent checkpoint for latent provenance.")
 
 
@@ -64,12 +110,6 @@ def _attach_labels(rows, batch):
 def _targets(args, batch, device):
     key = LABEL_KEYS[args.task]
     return torch.tensor([p["labels"][key] for p in batch], device=device, dtype=torch.long)
-
-
-def _metric_rows(rows):
-    fields = {"stay_id", "sample_id", "task", "ground_truth", "predictions", "agent_probabilities",
-              "predictor_ids", "predictor_weights", "aggregation", "prediction_available", "complete_case"}
-    return [{key: value for key, value in row.items() if key in fields} for row in rows]
 
 
 def _epoch_metrics(rows, task, bins):
@@ -87,56 +127,132 @@ def _epoch_metrics(rows, task, bins):
     return result
 
 
-def _identity(args, architecture):
-    from latent import card_signature
-    root = Path(args.output_dir)
-    cohorts = {split: json.loads((root / "cohorts" / f"{split}.json").read_text()) for split in ("train", "val")}
-    return {"card_signature": card_signature(architecture.system_card),
-        "backbone": architecture.bridge.provenance(), "task": args.task,
-        "dataset": args.dataset, "seed": args.seed,
-        "cohorts": {key: {field: value[field] for field in ("source_sha256", "stay_ids_sha256", "selected_stays")}
-                    for key, value in cohorts.items()}}
+def read_vector_checkpoint(value):
+    """Load only the new query protocol, keeping legacy checkpoints separate."""
+    path = checkpoint_path(value)
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    required = {"blocks", "card", "card_signature", "backbone", "task", "identity",
+                "trial_identity", "metadata", "initial_token_ids", "optimizer", "scheduler", "rng"}
+    if saved.get("protocol") != "recipient_query_vectors_v1" or not required.issubset(saved):
+        raise ValueError(f"Not a complete recipient query vector checkpoint: {path}")
+    from tools import vector_signature
+    if saved["card_signature"] != vector_signature(saved["card"]):
+        raise ValueError("Vector checkpoint card signature is inconsistent.")
+    for name in ("card_signature", "backbone", "task"):
+        if saved[name] != saved["identity"].get(name):
+            raise ValueError(f"Vector checkpoint identity is inconsistent for {name}.")
+    if set(saved["blocks"]) != {"queries"}:
+        raise ValueError("This vector protocol permits only learned communication queries.")
+    return saved
 
 
-def train(args, architecture, train_loader, val_loader, wandb_run):
+def _vector_setup(args, architecture, train_loader, val_loader):
+    """Validate the fixed experiment contract and the shared learning rate."""
+    if getattr(args, "resume_from_checkpoint", None):
+        raise ValueError("Recipient query training does not yet support resuming. Use a fresh run; no checkpoint was silently restarted.")
+    if architecture.system_card["execution_mode"] != "communication_vectors":
+        raise ValueError("train_vectors requires a communication_vectors card.")
+    if args.batch_size != 3 or args.inference_batch_size != 3:
+        raise ValueError("Recipient query experiments require patient batch size 3 for training and validation.")
+    if args.seed not in {42, 77, 273} or not 1 <= args.epochs <= 40 or args.early_stopping_patience != 3:
+        raise ValueError("Use seeds 42, 77 or 273, at most 40 epochs and early stopping patience 3.")
+    if args.weight_decay != 0 or args.optimizer.lower() != "adamw" or args.selection_metric != "auroc":
+        raise ValueError("Recipient query training uses AdamW, zero weight decay and validation AUROC selection.")
+    if args.lr_scheduler not in {"linear", "cosine", "constant"} or not 0 <= args.warmup_ratio < 1:
+        raise ValueError("Use a supported schedule and warmup ratio in [0, 1).")
+    if args.gradient_accumulation_steps < 1 or not math.isfinite(args.max_grad_norm) or args.max_grad_norm <= 0:
+        raise ValueError("Gradient accumulation and clipping settings are invalid.")
+    path = getattr(args, "learning_rate_manifest", None)
+    index = getattr(args, "learning_rate_index", None)
+    if not path or type(index) is not int or not 0 <= index < 5:
+        raise ValueError("Provide the shared --learning_rate_manifest and a zero based --learning_rate_index in 0..4.")
+    rates = load_rates(path)
+    canonical_rates = load_rates(Path(__file__).resolve().parent / "System_Cards/shared_learning_rates.json")
+    if rates != canonical_rates:
+        raise ValueError("Every proposal and ablation must use the single delivered five-rate set.")
+    if args.learning_rate != rates[index]:
+        raise ValueError("The trial learning rate differs from its entry in the shared manifest.")
+    named = dict(architecture.blocks.named_parameters())
+    if set(named) != {"queries"} or not named["queries"].requires_grad or not named["queries"].numel():
+        raise ValueError("Only the nonempty communication query tensor may be trainable.")
+    if any(p.requires_grad or p.grad is not None for p in architecture.model.parameters()):
+        raise ValueError("Every backbone weight must be frozen and have no parameter gradient.")
+    for loader in (train_loader, val_loader):
+        if loader.batch_size != 3 or loader.drop_last or not len(loader.dataset):
+            raise ValueError("Loaders must retain all selected examples, including the final partial batch, with batch size 3.")
+        if len(loader) != math.ceil(len(loader.dataset) / 3):
+            raise ValueError("Loader length differs from the complete selected cohort.")
+    labels = getattr(val_loader.dataset, "label_classes", None)
+    if labels is None:
+        labels = {record["labels"][LABEL_KEYS[args.task]] for record in val_loader.dataset.records}
+    if labels != {0, 1}:
+        raise ValueError("Validation AUROC requires both outcome classes.")
+    return {"path": str(Path(path).expanduser().resolve()),
+            "sha256": hashlib.sha256(Path(path).expanduser().read_bytes()).hexdigest(),
+            "learning_rates": rates, "selected_index": index}
+
+
+def _vector_identity(args, architecture, train_loader, val_loader, manifest):
+    """Keep cohort and optimizer identity constant across the five LR trials."""
+    from tools import vector_signature
     if args.dataset == "critical_mm":
-        return train_native(args, architecture, train_loader, val_loader, wandb_run)
-    if architecture.system_card["execution_mode"] != "latent" or args.training_method != "latent":
-        raise ValueError("The new trainer requires a latent card and --training_method latent. Existing text inference remains supported.")
-    if hasattr(architecture, "prepare_training"):
-        architecture.prepare_training({"train": train_loader, "val": val_loader})
-    ce_only = architecture.config.get("objective") == "cross_entropy"
-    if ce_only and args.weight_decay != 0:
-        raise ValueError("CE-only ablations require --weight_decay 0.")
-    if args.prepare_latent_cache:
-        # Validate a real backward path once before releasing five training jobs.
-        probe = next(iter(train_loader))[:2]
-        print("Running real Qwen gradient smoke test on two training stays...", flush=True)
-        architecture.train()
-        check = architecture.forward_batch(probe, record=False)
-        F.nll_loss(check["log_probabilities"], _targets(args, probe, architecture.bridge.device)).backward()
-        gradients = {name: (None if p.grad is None else float(p.grad.norm()))
-                     for name, p in architecture.blocks.named_parameters()}
-        if not any(value is not None and math.isfinite(value) and value > 0 for value in gradients.values()):
-            raise RuntimeError("The real-backbone gradient smoke test failed.")
-        if any(p.grad is not None for p in architecture.model.parameters()):
-            raise RuntimeError("The gradient smoke test updated frozen backbone gradients.")
-        save_json(Path(args.output_dir) / "gradient_smoke_test.json", gradients)
-        print("Real Qwen gradient smoke test passed. Preparing full train/val cache...", flush=True)
-        architecture.blocks.zero_grad(set_to_none=True)
-        del check
-        counts = architecture.prepare_cache({"train": train_loader, "val": val_loader})
-        save_json(Path(args.output_dir) / "cache_preparation.json", counts)
-        print(json.dumps({"cache_prepared": counts, "cache_dir": str(architecture.cache_dir)}), flush=True)
-        return counts
-    if args.selection_metric != "auroc":
-        raise ValueError("This experiment selects checkpoints using full validation AUROC.")
-    if args.optimizer.lower() != "adamw" or args.lr_scheduler not in {"linear", "cosine", "constant"}:
-        raise ValueError("Supported optimizer: adamw; schedules: linear, cosine, constant.")
+        cohorts = {"train": train_loader.dataset.provenance, "val": val_loader.dataset.provenance}
+    else:
+        root = Path(args.output_dir) / "cohorts"
+        cohorts = {split: json.loads((root / f"{split}.json").read_text()) for split in ("train", "val")}
+    setup = {key: getattr(args, key) for key in (
+        "epochs", "batch_size", "inference_batch_size", "gradient_accumulation_steps",
+        "optimizer", "weight_decay", "lr_scheduler", "warmup_ratio", "max_grad_norm",
+        "early_stopping_patience", "early_stopping_min_delta", "gradient_checkpointing")}
+    return {"protocol": "recipient_query_vectors_v1", "card_signature": vector_signature(architecture.system_card),
+            "backbone": architecture.bridge.provenance(), "task": args.task, "dataset": args.dataset,
+            "cohort": getattr(args, "cohort", None), "seed": args.seed, "cohorts": cohorts,
+            "optimizer_setup": setup, "shared_learning_rates_sha256": manifest["sha256"],
+            "loss": "mean_agent_full_vocabulary_ce"}
+
+
+def _vector_rows(output, batch, predictors, task, seen):
+    """Reject missing, reordered, duplicate or failed predictions before metrics."""
+    from data.data_utils import PROBABILITY_KEYS
+    rows = output["results"]
+    logits, probabilities = output["full_logits"], output["probabilities"]
+    if len(rows) != len(batch) or tuple(logits.shape[:2]) != (len(batch), len(predictors)) or logits.ndim != 3:
+        raise RuntimeError("The vector model did not return one full vocabulary prediction per patient and agent.")
+    if tuple(probabilities.shape) != (len(batch),) or not torch.isfinite(probabilities).all():
+        raise RuntimeError("The vector model returned invalid aggregate probabilities.")
+    values = probabilities.detach().cpu().tolist()
+    for row, patient, probability in zip(rows, batch, values):
+        expected = str(patient.get("sample_id", patient["stay_id"]))
+        actual = str(row.get("sample_id", row.get("stay_id")))
+        if actual != expected or expected in seen or str(row.get("stay_id")) != str(patient["stay_id"]):
+            raise RuntimeError("A vector example is missing, duplicated or associated with the wrong patient.")
+        if row.get("prediction_available") is False or set(row.get("agent_probabilities", {})) != set(predictors):
+            raise RuntimeError(f"A patient or agent prediction failed for {expected}.")
+        stored = row.get("predictions", {}).get(PROBABILITY_KEYS[task])
+        if stored is None or not math.isfinite(float(stored)) or not math.isclose(float(stored), probability, rel_tol=1e-6, abs_tol=1e-7):
+            raise RuntimeError(f"Returned and recorded vector probabilities differ for {expected}.")
+        if row.get("aggregation") != "mean":
+            raise RuntimeError("Recipient query predictions require an equal mean of all agents.")
+        if patient["labels"][LABEL_KEYS[task]] not in (0, 1):
+            raise ValueError("A vector training target is not binary.")
+        seen.add(expected)
+    return _attach_labels(rows, batch)
+
+
+def train_vectors(args, architecture, train_loader, val_loader, wandb_run):
+    """Train only communication queries with mean full vocabulary agent CE."""
+    import time
+    from evaluation import PredictionBuffer
+    manifest = _vector_setup(args, architecture, train_loader, val_loader)
     root = Path(args.output_dir)
-    identity = _identity(args, architecture)
+    root.mkdir(parents=True, exist_ok=True)
+    if any((root / name).exists() for name in ("best.pt", "last.pt", "training_summary.json", "training_failure.json", "history.jsonl", "training", "validation")):
+        raise FileExistsError("Vector training needs a fresh run directory; existing checkpoints and JSONL files were preserved.")
+    identity = _vector_identity(args, architecture, train_loader, val_loader, manifest)
+    trial_identity = {**identity, "learning_rate": args.learning_rate, "learning_rate_index": manifest["selected_index"]}
     parameters = list(architecture.blocks.parameters())
-    optimizer = torch.optim.AdamW(parameters, lr=args.learning_rate, weight_decay=args.weight_decay)
+    predictors = [agent["id"] for agent in architecture.system_card["agents"]]
+    optimizer = torch.optim.AdamW(parameters, lr=args.learning_rate, weight_decay=0.)
     updates_per_epoch = math.ceil(len(train_loader) / args.gradient_accumulation_steps)
     planned_updates = updates_per_epoch * args.epochs
     warmup = int(planned_updates * args.warmup_ratio)
@@ -144,456 +260,185 @@ def train(args, architecture, train_loader, val_loader, wandb_run):
     def rate(step):
         if warmup and step < warmup:
             return (step + 1) / warmup
-        progress = min(1, max(0, (step - warmup) / max(1, planned_updates - warmup)))
-        return 1 if args.lr_scheduler == "constant" else (1 - progress if args.lr_scheduler == "linear"
-            else 0.5 * (1 + math.cos(math.pi * progress)))
+        fraction = min(1., max(0., (step - warmup) / max(1, planned_updates - warmup)))
+        return 1. if args.lr_scheduler == "constant" else .5 * (1 + math.cos(math.pi * fraction)) if args.lr_scheduler == "cosine" else 1 - fraction
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, rate)
-    best_auc, best_epoch, stale, update, start_epoch = -math.inf, 0, 0, 0, 1
-    if args.resume_from_checkpoint:
-        saved = read_checkpoint(args.resume_from_checkpoint)
-        if saved["identity"] != identity:
-            raise ValueError("Resume requires the same card, backbone, task, seed and train/val cohorts.")
-        for name in ("learning_rate", "batch_size", "gradient_accumulation_steps"):
-            if saved["metadata"][name] != getattr(args, name):
-                raise ValueError(f"Resume cannot silently change {name}.")
-        architecture.blocks.load_state_dict(saved["blocks"])
-        optimizer.load_state_dict(saved["optimizer"])
-        scheduler.load_state_dict(saved["scheduler"])
-        start_epoch = saved["epoch"] + 1
-        best_auc, best_epoch, stale, update = saved["best_auc"], saved["best_epoch"], saved["stale_epochs"], saved["optimizer_updates"]
-        torch.set_rng_state(saved["rng"]["torch"])
-        if torch.cuda.is_available() and saved["rng"]["cuda"]:
-            torch.cuda.set_rng_state_all(saved["rng"]["cuda"])
-        random.setstate(saved["rng"]["python"])
-        train_loader.generator.set_state(saved["rng"]["loader"])
-        previous_best = checkpoint_path(args.resume_from_checkpoint).parent / "best.pt"
-        if not previous_best.exists():
-            raise ValueError("Resume requires the previous best.pt next to last.pt.")
-        if previous_best.resolve() != (root / "best.pt").resolve():
-            import shutil
-            shutil.copy2(previous_best, root / "best.pt")
-    best_auc_for_patience = saved.get("patience_best_auc", best_auc) if args.resume_from_checkpoint else best_auc
-    key = LABEL_KEYS[args.task]
-    val_classes = {record["labels"][key] for record in val_loader.dataset.records}
-    if val_classes != {0, 1}:
-        raise ValueError("Validation AUROC needs both outcome classes. Select a larger validation cohort.")
-    gradients_checked = False
-    metadata = {"training_method": "latent", "train_target": "information_blocks",
-        "agent_weights_frozen": True, "num_train_samples": len(train_loader.dataset),
-        "num_val_samples": len(val_loader.dataset), "learning_rate": args.learning_rate,
-        "epochs": args.epochs, "early_stopping_patience": args.early_stopping_patience,
-        "batch_size": args.batch_size, "gradient_accumulation_steps": args.gradient_accumulation_steps,
-        "selection_metric": "full/aggregate/auroc", "seed": args.seed,
-        "trainable_parameters": sum(p.numel() for p in parameters),
-        "optimizer": args.optimizer, "weight_decay": args.weight_decay,
-        "lr_scheduler": args.lr_scheduler, "warmup_ratio": args.warmup_ratio,
-        "max_grad_norm": args.max_grad_norm, "gradient_checkpointing": args.gradient_checkpointing,
-        "adapter_method": None, "lora_rank": None, "lora_alpha": None}
-    if ce_only:
-        metadata.update(objective="cross_entropy", variant=architecture.config.get("variant", "continuous_tools"),
-                        communication_hops=architecture.config["max_depth"])
-    print(json.dumps({"training_stays": len(train_loader.dataset), "validation_stays": len(val_loader.dataset),
-        "maximum_epochs": args.epochs, "patience": args.early_stopping_patience,
-        "updates_per_epoch": updates_per_epoch, "trainable_parameters": metadata["trainable_parameters"]}), flush=True)
+    metadata = {**identity["optimizer_setup"], "training_method": "communication_vectors",
+        "train_target": "communication_queries", "agent_weights_frozen": True,
+        "loss_reduction": "mean_patient_mean_agent_full_vocabulary_ce", "seed": args.seed,
+        "learning_rate": args.learning_rate, "learning_rate_manifest": manifest,
+        "num_train_samples": len(train_loader.dataset), "num_val_samples": len(val_loader.dataset),
+        "trainable_parameters": sum(p.numel() for p in parameters), "selection_metric": "full/aggregate/auroc",
+        "communication_hops": architecture.system_card["vectors"]["hops"], "resume_supported": False,
+        "adapter_method": None, "lora_rank": None, "lora_alpha": None,
+        "sample_unit": "prediction_example" if args.dataset == "critical_mm" else "patient_stay",
+        "train_metric_protocol": "Online predictions collected during optimizer updates"}
     save_json(root / "training_metadata.json", metadata)
     save_json(root / "training_identity.json", identity)
-    wandb_run.summary["train_metric_protocol"] = "Online predictions collected during updates; no extra training-data inference pass."
-    if hasattr(wandb_run, "define_metric"):
-        wandb_run.define_metric("batch_step")
-        wandb_run.define_metric("epoch")
-        wandb_run.define_metric("train_batch/*", step_metric="batch_step")
-        wandb_run.define_metric("train/*", step_metric="epoch")
-        wandb_run.define_metric("val/*", step_metric="epoch")
-        wandb_run.define_metric("optimizer/*", step_metric="optimizer/updates")
-    last_epoch = start_epoch - 1
-    try:
-        for epoch in range(start_epoch, args.epochs + 1):
-            architecture.train()
-            architecture.set_trace_phase(f"training/epoch_{epoch:02d}")
-            optimizer.zero_grad(set_to_none=True)
-            train_sum, train_count = 0.0, 0
-            train_total, train_reg = 0.0, {name: 0.0 for name in ("data", "overlap", "balance", "communication")}
-            train_predictions = []
-            group_stays = 0
-            with (architecture.trace_dir / "traces.jsonl").open("w") as traces:
-                progress = tqdm(train_loader, desc=f"Train epoch {epoch}/{args.epochs}", unit="batch")
-                for batch_number, batch in enumerate(progress, 1):
-                    output = architecture.forward_batch(batch)
-                    targets = _targets(args, batch, architecture.bridge.device)
-                    cross_entropy = F.nll_loss(output["log_probabilities"], targets)
-                    loss = cross_entropy if ce_only else cross_entropy + output["regularization"]
-                    if not torch.isfinite(loss):
-                        raise RuntimeError("Training loss is nonfinite.")
-                    # Accumulate sums; divide gradients by the actual stay count,
-                    # including a short final batch or accumulation group.
+    best_auc, patience_auc, best_epoch, stale, updates, last_epoch = -math.inf, -math.inf, 0, 0, 0, 0
+    phase, epoch, batch_number, current_ids = "setup", 0, 0, []
+    totals = {"training_active_seconds": 0., "validation_active_seconds": 0.,
+              "training_forward_seconds": 0., "validation_forward_seconds": 0.,
+              "training_examples": 0, "validation_examples": 0,
+              "training_usage": {}, "validation_usage": {}}
+    cuda_devices = {p.device for p in list(architecture.model.parameters()) + parameters if p.is_cuda}
+
+    def synchronize():
+        for device in cuda_devices:
+            torch.cuda.synchronize(device)
+
+    def run_phase(loader, training):
+        nonlocal updates, phase, batch_number, current_ids
+        phase = "training" if training else "validation"
+        architecture.train(training)
+        if hasattr(loader.sampler, "set_epoch"):
+            loader.sampler.set_epoch(epoch, 0)
+        directory = root / phase / f"epoch_{epoch:02d}"
+        directory.mkdir(parents=True, exist_ok=False)
+        if hasattr(architecture, "set_trace_phase"):
+            architecture.set_trace_phase(f"{phase}/epoch_{epoch:02d}")
+        buffer = PredictionBuffer(len(loader.dataset), args.task, predictors, aggregation="mean")
+        seen, loss_sum, group_examples = set(), 0., 0
+        optimizer.zero_grad(set_to_none=True)
+        with (torch.enable_grad() if training else torch.no_grad()), (directory / "predictions.jsonl").open("x") as handle:
+            for batch_number, batch in enumerate(tqdm(loader, desc=f"{phase.capitalize()} epoch {epoch}", unit="batch"), 1):
+                expected = min(3, len(loader.dataset) - (batch_number - 1) * 3)
+                if len(batch) != expected or not batch:
+                    raise RuntimeError("Loader changed patient batch size or omitted selected examples.")
+                current_ids = [str(p.get("sample_id", p["stay_id"])) for p in batch]
+                synchronize()
+                started = time.perf_counter()
+                output = architecture.forward_batch(batch, record=True)
+                loss = architecture.answer_loss(output, _targets(args, batch, output["full_logits"].device))
+                if loss.ndim != 0 or not torch.isfinite(loss):
+                    raise RuntimeError("Full vocabulary vector cross entropy is nonfinite or not scalar.")
+                if training:
                     (loss * len(batch)).backward()
-                    group_stays += len(batch)
-                    for row in _attach_labels(output["results"], batch):
-                        traces.write(json.dumps(row, allow_nan=False) + "\n")
-                    train_predictions.extend(_metric_rows(output["results"]))
-                    traces.flush()
-                    train_sum += float(cross_entropy.detach()) * len(batch)
-                    train_total += float(loss.detach()) * len(batch)
-                    for name, value in output["regularizers"].items():
-                        train_reg[name] += float(value.detach()) * len(batch)
-                    train_count += len(batch)
-                    if batch_number % args.gradient_accumulation_steps == 0 or batch_number == len(train_loader):
+                    group_examples += len(batch)
+                    if batch_number % args.gradient_accumulation_steps == 0 or batch_number == len(loader):
                         for parameter in parameters:
-                            if parameter.grad is not None:
-                                parameter.grad.div_(group_stays)
+                            if parameter.grad is None or not torch.isfinite(parameter.grad).all():
+                                raise RuntimeError("Communication queries have a missing or nonfinite gradient.")
+                            parameter.grad.div_(group_examples)
                         norm = torch.nn.utils.clip_grad_norm_(parameters, args.max_grad_norm, error_if_nonfinite=True)
-                        if not gradients_checked:
-                            gradient_map = {name: (None if p.grad is None else float(p.grad.norm()))
-                                            for name, p in architecture.blocks.named_parameters()}
-                            if not any(value is not None and value > 0 for value in gradient_map.values()):
-                                raise RuntimeError("No gradient reached the information blocks.")
-                            if any(p.grad is not None for p in architecture.model.parameters()):
-                                raise RuntimeError("Frozen backbone unexpectedly accumulated parameter gradients.")
-                            save_json(root / "first_batch_gradients.json", gradient_map)
-                            gradients_checked = True
+                        if updates == 0:
+                            gradient = float(architecture.blocks.queries.grad.norm())
+                            if not math.isfinite(gradient) or gradient <= 0:
+                                raise RuntimeError("No gradient reached the communication queries through the frozen backbone.")
+                            save_json(root / "first_batch_gradients.json", {"queries": gradient, "backbone_weights_frozen": True})
+                        if any(p.grad is not None for p in architecture.model.parameters()):
+                            raise RuntimeError("Frozen backbone weights accumulated parameter gradients.")
                         optimizer.step()
                         scheduler.step()
                         optimizer.zero_grad(set_to_none=True)
-                        group_stays = 0
-                        update += 1
-                        wandb_run.log({"optimizer/updates": update, "optimizer/lr": scheduler.get_last_lr()[0],
-                            "optimizer/gradient_norm": float(norm), "epoch": epoch})
-                    wandb_run.log({"batch_step": (epoch - 1) * len(train_loader) + batch_number,
-                        "epoch": epoch, "train_batch/cross_entropy": float(cross_entropy.detach()),
-                        "train_batch/total_loss": float(loss.detach()),
-                        "train_batch/regularization_total": float(output["regularization"].detach()),
-                        "train_batch/stays_seen_this_epoch": train_count,
-                        **{f"train_batch/regularizer_{name}": float(value.detach())
-                           for name, value in output["regularizers"].items()}})
-                    progress.set_postfix(ce=f"{float(cross_entropy.detach()):.4f}", updates=update)
-                    del output, loss, cross_entropy
-            architecture.eval()
-            architecture.set_trace_phase(f"validation/epoch_{epoch:02d}")
-            probabilities, labels, val_loss_sum, val_count = [], [], 0.0, 0
-            val_total, val_reg = 0.0, {name: 0.0 for name in ("data", "overlap", "balance", "communication")}
-            val_predictions = []
-            with torch.no_grad(), (architecture.trace_dir / "predictions.jsonl").open("w") as predictions:
-                for batch in tqdm(val_loader, desc=f"Validate epoch {epoch}", unit="batch"):
-                    output = architecture.forward_batch(batch)
-                    targets = _targets(args, batch, architecture.bridge.device)
-                    val_loss_sum += float(F.nll_loss(output["log_probabilities"], targets, reduction="sum"))
-                    val_total += float(F.nll_loss(output["log_probabilities"], targets) + (0 if ce_only else output["regularization"])) * len(batch)
-                    for name, value in output["regularizers"].items():
-                        val_reg[name] += float(value) * len(batch)
-                    val_count += len(batch)
-                    probabilities.extend(output["probabilities"].cpu().tolist())
-                    labels.extend(targets.cpu().tolist())
-                    for row in _attach_labels(output["results"], batch):
-                        predictions.write(json.dumps(row, allow_nan=False) + "\n")
-                    val_predictions.extend(_metric_rows(output["results"]))
-                    predictions.flush()
+                        group_examples = 0
+                        updates += 1
+                        if wandb_run is not None:
+                            wandb_run.log({"optimizer/updates": updates, "optimizer/lr": scheduler.get_last_lr()[0], "optimizer/gradient_norm": float(norm), "epoch": epoch})
+                synchronize()
+                totals[f"{phase}_active_seconds"] += time.perf_counter() - started
+                seconds = float(output["seconds"])
+                if not math.isfinite(seconds) or seconds < 0:
+                    raise RuntimeError("Vector forward execution time is invalid.")
+                totals[f"{phase}_forward_seconds"] += seconds
+                usage = output.get("usage", {})
+                if not {"generated_text_tokens", "latent_positions"}.issubset(usage):
+                    raise RuntimeError("Vector output must report generated text tokens and latent positions.")
+                for key, value in usage.items():
+                    if type(value) is not int or value < 0:
+                        raise RuntimeError(f"Invalid vector usage count: {key}")
+                    totals[f"{phase}_usage"][key] = totals[f"{phase}_usage"].get(key, 0) + value
+                rows = _vector_rows(output, batch, predictors, args.task, seen)
+                buffer.extend(rows)
+                for row in rows:
+                    handle.write(json.dumps(row, allow_nan=False) + "\n")
+                handle.flush()
+                loss_sum += float(loss.detach()) * len(batch)
+                totals[f"{phase}_examples"] += len(batch)
+                current_ids = []
+                del output, loss
+        if len(buffer) != len(loader.dataset) or group_examples:
+            raise RuntimeError("Epoch did not process every selected example and gradient accumulation group.")
+        return buffer, loss_sum / len(buffer)
+
+    try:
+        for epoch in range(1, args.epochs + 1):
+            train_buffer, train_loss = run_phase(train_loader, True)
+            val_buffer, val_loss = run_phase(val_loader, False)
+            _, labels, _, probabilities, _ = val_buffer.arrays()
             auc = float(roc_auc_score(labels, probabilities))
-            train_metrics = _epoch_metrics(train_predictions, args.task, args.ece_bins)
-            val_metrics = _epoch_metrics(val_predictions, args.task, args.ece_bins)
-            save_json(architecture.trace_dir / "epoch_metrics.json", {"epoch": epoch,
-                "train": train_metrics, "val": val_metrics,
-                "train_metric_protocol": "online predictions during optimizer updates"})
+            if not math.isfinite(auc):
+                raise RuntimeError("Validation AUROC is nonfinite.")
+            train_metrics = _epoch_metrics(train_buffer, args.task, args.ece_bins)
+            val_metrics = _epoch_metrics(val_buffer, args.task, args.ece_bins)
             improved = auc > best_auc
-            patience_improved = auc > best_auc_for_patience + args.early_stopping_min_delta
             if improved:
                 best_auc, best_epoch = auc, epoch
-            if patience_improved:
-                best_auc_for_patience, stale = auc, 0
+            if auc > patience_auc + args.early_stopping_min_delta:
+                patience_auc, stale = auc, 0
             else:
                 stale += 1
-            last_epoch = epoch
-            record = {"epoch": epoch, "optimizer_updates": update, "train_cross_entropy": train_sum / train_count,
-                "validation_auroc": auc, "validation_cross_entropy": val_loss_sum / val_count,
-                "best_validation_auroc": best_auc, "best_epoch": best_epoch,
-                "epochs_without_improvement": stale, "train_stays": train_count, "validation_stays": val_count,
-                "train_metrics": train_metrics, "validation_metrics": val_metrics}
+            record = {"epoch": epoch, "optimizer_updates": updates, "train_cross_entropy": train_loss,
+                "validation_cross_entropy": val_loss, "validation_auroc": auc,
+                "best_validation_auroc": best_auc, "best_epoch": best_epoch, "epochs_without_improvement": stale,
+                "train_examples": len(train_buffer), "validation_examples": len(val_buffer),
+                "train_metrics": train_metrics, "validation_metrics": val_metrics, "cumulative_execution": totals}
             with (root / "history.jsonl").open("a") as handle:
                 handle.write(json.dumps(record, allow_nan=False) + "\n")
-            checkpoint = {"protocol": "latent_information_flow_v1", "blocks": architecture.blocks.state_dict(),
+            numpy_state = np.random.get_state()
+            checkpoint = {"protocol": "recipient_query_vectors_v1", "blocks": architecture.blocks.state_dict(),
                 "card": architecture.system_card, "card_signature": identity["card_signature"],
-                "backbone": identity["backbone"], "identity": identity,
+                "backbone": identity["backbone"], "task": args.task, "identity": identity, "trial_identity": trial_identity,
+                "initial_token_ids": list(architecture.blocks.initial_token_ids),
                 "metadata": {**metadata, "checkpoint_epoch": epoch, "best_epoch": best_epoch},
                 "epoch": epoch, "best_auc": best_auc, "best_epoch": best_epoch, "stale_epochs": stale,
-                "patience_best_auc": best_auc_for_patience,
-                "optimizer_updates": update, "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+                "patience_best_auc": patience_auc, "optimizer_updates": updates, "execution": totals,
+                "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
                 "rng": {"torch": torch.get_rng_state(), "python": random.getstate(),
                     "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
-                    "loader": train_loader.generator.get_state()}}
-            for filename in (["best.pt", "last.pt"] if improved else ["last.pt"]):
-                temporary = root / f".{filename}.{uuid4().hex}.tmp"
+                    "loader": train_loader.generator.get_state() if train_loader.generator is not None else None,
+                    "numpy": {"algorithm": numpy_state[0], "keys": torch.from_numpy(numpy_state[1].astype(np.int64)),
+                              "position": int(numpy_state[2]), "has_gaussian": int(numpy_state[3]), "cached_gaussian": float(numpy_state[4])}}}
+            for name in (["best.pt", "last.pt"] if improved else ["last.pt"]):
+                temporary = root / f".{name}.{uuid4().hex}.tmp"
                 torch.save(checkpoint, temporary)
-                os.replace(temporary, root / filename)
+                os.replace(temporary, root / name)
             save_json(root / "best_checkpoint.json", {"checkpoint": str((root / "best.pt").resolve()),
                 "epoch": best_epoch, "validation_auroc": best_auc, "learning_rate": args.learning_rate})
-            wandb_run.log({"epoch": epoch, "train/cross_entropy": train_sum / train_count,
-                "train/total_loss": train_total / train_count, "val/total_loss": val_total / val_count,
-                "val/cross_entropy": val_loss_sum / val_count,
-                **{f"train/regularizer_{name}": value / train_count for name, value in train_reg.items()},
-                **{f"val/regularizer_{name}": value / val_count for name, value in val_reg.items()},
-                **{f"train/{name}": value for name, value in train_metrics.items() if value is not None},
-                **{f"val/{name}": value for name, value in val_metrics.items() if value is not None},
-                "val/best_auroc": best_auc, "val/stale_epochs": stale,
-                "val/early_stop_triggered": bool(args.early_stopping_patience and stale >= args.early_stopping_patience),
-                "optimizer/updates": update})
-            print(json.dumps(record), flush=True)
-            if args.early_stopping_patience and stale >= args.early_stopping_patience:
+            last_epoch = epoch
+            if wandb_run is not None:
+                wandb_run.log({"epoch": epoch, "train/cross_entropy": train_loss, "val/cross_entropy": val_loss,
+                    **{f"train/{key}": value for key, value in train_metrics.items() if value is not None},
+                    **{f"val/{key}": value for key, value in val_metrics.items() if value is not None},
+                    "val/best_auroc": best_auc, "val/stale_epochs": stale})
+            print(json.dumps({key: value for key, value in record.items() if key not in {"train_metrics", "validation_metrics", "cumulative_execution"}}), flush=True)
+            if stale >= 3:
                 break
         summary = {"status": "completed", "last_epoch": last_epoch, "best_epoch": best_epoch,
             "best_validation_auroc": best_auc, "learning_rate": args.learning_rate,
             "checkpoint": str((root / "best.pt").resolve()), "identity": identity,
-            "training_metadata": metadata}
+            "trial_identity": trial_identity, "training_metadata": metadata, "execution": totals,
+            "trainable_parameters": metadata["trainable_parameters"], "optimizer_updates": updates}
         save_json(root / "training_summary.json", summary)
-        wandb_run.summary.update({"best_validation_auroc": best_auc, "best_epoch": best_epoch,
-            "optimizer_updates": update, "best_checkpoint": str((root / "best.pt").resolve()),
-            "training_stays": len(train_loader.dataset), "validation_stays": len(val_loader.dataset)})
+        if wandb_run is not None:
+            wandb_run.summary.update({"best_validation_auroc": best_auc, "best_epoch": best_epoch,
+                "best_checkpoint": summary["checkpoint"], "optimizer_updates": updates, "execution": totals})
         return summary
     except Exception as error:
-        save_json(root / "training_failure.json", {"last_completed_epoch": last_epoch,
-            "error_type": type(error).__name__, "error": str(error)})
+        save_json(root / "training_failure.json", {"phase": phase, "epoch": epoch, "batch": batch_number,
+            "current_batch_sample_ids": current_ids, "last_completed_epoch": last_epoch,
+            "error_type": type(error).__name__, "error": str(error), "execution": totals})
         raise
 
 
-def train_native(args, architecture, train_loader, val_loader, wandb_run):
-    """Full native cohorts, compact metrics, and resumable batch checkpoints."""
-    from evaluation import PredictionBuffer
-    from latent import card_signature
-    if args.training_method != "latent" or architecture.config.get("objective") != "cross_entropy" or args.weight_decay != 0:
-        raise ValueError("Native training requires the supplied CE-only latent cards with zero weight decay.")
-    if args.prepare_latent_cache:
-        raise ValueError("Native data are read directly. Do not prepare persistent feature caches.")
-    if args.selection_metric != "auroc" or args.optimizer.lower() != "adamw":
-        raise ValueError("Native experiments select full validation AUROC and use AdamW.")
-    if val_loader.dataset.label_classes != {0, 1}:
-        raise ValueError("The selected validation examples need both classes for AUROC.")
-    root = Path(args.output_dir)
-    identity = {"card_signature": card_signature(architecture.system_card),
-        "backbone": architecture.bridge.provenance(), "dataset": args.dataset,
-        "cohort": args.cohort, "task": args.task, "seed": args.seed, "cv_rep": args.cv_rep,
-        "fold": args.fold, "history_hours": args.hourly_history_hours,
-        "cohorts": {"train": train_loader.dataset.provenance, "val": val_loader.dataset.provenance}}
-    saved = read_checkpoint(args.resume_from_checkpoint) if args.resume_from_checkpoint else None
-    if saved and saved.get("identity") != identity:
-        raise ValueError("Resume requires identical native data, selected examples, card, task, fold, history and seed.")
-    if saved and architecture.config.get("variant") == "static_masks":
-        architecture._initialize_static(saved["blocks"]["data_logits"].shape[1], saved["blocks"]["edge_logits"].shape[1])
-    elif not saved and hasattr(architecture, "prepare_training"):
-        architecture.prepare_training({"train": train_loader, "val": val_loader})
-    parameters = list(architecture.blocks.parameters())
-    optimizer = torch.optim.AdamW(parameters, lr=args.learning_rate, weight_decay=0.)
-    batches = math.ceil(len(train_loader.dataset) / args.batch_size)
-    updates_per_epoch = math.ceil(batches / args.gradient_accumulation_steps)
-    planned = updates_per_epoch * args.epochs
-    warmup = int(planned * args.warmup_ratio)
-
-    def rate(step):
-        if warmup and step < warmup:
-            return (step + 1) / warmup
-        fraction = min(1., max(0., (step - warmup) / max(1, planned - warmup)))
-        if args.lr_scheduler == "constant":
-            return 1.
-        if args.lr_scheduler == "cosine":
-            return .5 * (1 + math.cos(math.pi * fraction))
-        if args.lr_scheduler != "linear":
-            raise ValueError("Unsupported native learning-rate schedule.")
-        return 1 - fraction
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, rate)
-    predictors = [agent["id"] for agent in architecture.system_card["agents"] if "predict" in agent["tools"]]
-    best_auc, patience_auc, best_epoch, stale, update = -math.inf, -math.inf, 0, 0, 0
-    start_epoch, resume = 1, None
-    if saved:
-        for name in ("learning_rate", "batch_size", "gradient_accumulation_steps", "epochs", "lr_scheduler", "warmup_ratio"):
-            if saved["metadata"][name] != getattr(args, name):
-                raise ValueError(f"Resume cannot change {name}.")
-        architecture.blocks.load_state_dict(saved["blocks"])
-        optimizer.load_state_dict(saved["optimizer"])
-        scheduler.load_state_dict(saved["scheduler"])
-        best_auc, patience_auc = saved["best_auc"], saved["patience_best_auc"]
-        best_epoch, stale, update = saved["best_epoch"], saved["stale_epochs"], saved["optimizer_updates"]
-        resume = saved["native_progress"]
-        start_epoch = resume["epoch"] + (resume["phase"] == "epoch_complete")
-        torch.set_rng_state(saved["rng"]["torch"])
-        if torch.cuda.is_available() and saved["rng"]["cuda"]:
-            torch.cuda.set_rng_state_all(saved["rng"]["cuda"])
-        random.setstate(saved["rng"]["python"])
-        previous_best = checkpoint_path(args.resume_from_checkpoint).parent / "best.pt"
-        if best_epoch and not previous_best.exists():
-            raise ValueError("A resumed run with a completed best epoch needs its best.pt next to last.pt.")
-        if previous_best.exists() and previous_best.resolve() != (root / "best.pt").resolve():
-            import shutil
-            shutil.copy2(previous_best, root / "best.pt")
-    metadata = {"training_method": "latent", "train_target": "information_blocks",
-        "agent_weights_frozen": True, "objective": "cross_entropy", "sample_unit": "prediction_example",
-        "num_train_samples": len(train_loader.dataset), "num_val_samples": len(val_loader.dataset),
-        "learning_rate": args.learning_rate, "epochs": args.epochs,
-        "early_stopping_patience": args.early_stopping_patience, "batch_size": args.batch_size,
-        "gradient_accumulation_steps": args.gradient_accumulation_steps, "weight_decay": 0.,
-        "optimizer": args.optimizer, "lr_scheduler": args.lr_scheduler, "warmup_ratio": args.warmup_ratio,
-        "gradient_checkpointing": args.gradient_checkpointing, "max_grad_norm": args.max_grad_norm,
-        "selection_metric": "full/aggregate/auroc", "seed": args.seed,
-        "trainable_parameters": sum(p.numel() for p in parameters), "adapter_method": None,
-        "lora_rank": None, "lora_alpha": None, "cohort": args.cohort, "task": args.task,
-        "communication_hops": architecture.config["max_depth"], "resume_from": args.resume_from_checkpoint}
-    save_json(root / "training_metadata.json", metadata)
-    save_json(root / "training_identity.json", identity)
-    wandb_run.summary.update(native_data=identity["cohorts"], sample_unit="prediction_example")
-    print(json.dumps({"training_examples": len(train_loader.dataset), "validation_examples": len(val_loader.dataset),
-        "maximum_epochs": args.epochs, "patience": args.early_stopping_patience,
-        "checkpoint_every_updates": args.checkpoint_every_updates,
-        "trainable_parameters": metadata["trainable_parameters"]}), flush=True)
-    if hasattr(wandb_run, "define_metric"):
-        wandb_run.define_metric("epoch")
-        wandb_run.define_metric("train/*", step_metric="epoch")
-        wandb_run.define_metric("val/*", step_metric="epoch")
-    gradients_checked = False
-    train_metrics_buffer, val_metrics_buffer = None, None
-    train_ce_sum, val_ce_sum, train_batch, val_batch = 0., 0., 0, 0
-
-    def checkpoint(epoch, phase, best=False):
-        progress = {"epoch": epoch, "phase": phase, "train_batch": train_batch, "val_batch": val_batch,
-            "train_ce_sum": train_ce_sum, "val_ce_sum": val_ce_sum,
-            "train_metrics": train_metrics_buffer.state_dict() if phase != "epoch_complete" else None,
-            "val_metrics": val_metrics_buffer.state_dict() if phase == "val" else None}
-        value = {"protocol": "latent_information_flow_v1", "blocks": architecture.blocks.state_dict(),
-            "card": architecture.system_card, "card_signature": identity["card_signature"],
-            "backbone": identity["backbone"], "identity": identity,
-            "metadata": {**metadata, "checkpoint_epoch": epoch, "best_epoch": best_epoch},
-            "epoch": epoch, "best_auc": best_auc, "best_epoch": best_epoch, "stale_epochs": stale,
-            "patience_best_auc": patience_auc, "optimizer_updates": update,
-            "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "native_progress": progress,
-            "rng": {"torch": torch.get_rng_state(), "python": random.getstate(),
-                    "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []}}
-        for filename in (["last.pt", "best.pt"] if best else ["last.pt"]):
-            temporary = root / f".{filename}.{uuid4().hex}.tmp"
-            torch.save(value, temporary)
-            os.replace(temporary, root / filename)
-        save_json(root / "last_checkpoint.json", {"checkpoint": str((root / "last.pt").resolve()),
-            "epoch": epoch, "phase": phase, "optimizer_updates": update,
-            "completed_train_examples": len(train_metrics_buffer), "completed_val_examples": len(val_metrics_buffer)})
-
-    if args.early_stopping_patience and stale >= args.early_stopping_patience:
-        start_epoch = args.epochs + 1
-    last_epoch = saved["epoch"] if saved else 0
-    for epoch in range(start_epoch, args.epochs + 1):
-        train_metrics_buffer = PredictionBuffer(len(train_loader.dataset), args.task, predictors)
-        val_metrics_buffer = PredictionBuffer(len(val_loader.dataset), args.task, predictors)
-        train_ce_sum, val_ce_sum, train_batch, val_batch = 0., 0., 0, 0
-        phase = "train"
-        if resume and resume["epoch"] == epoch and resume["phase"] != "epoch_complete":
-            phase = resume["phase"]
-            train_metrics_buffer.load_state_dict(resume["train_metrics"])
-            if resume["val_metrics"] is not None:
-                val_metrics_buffer.load_state_dict(resume["val_metrics"])
-            train_ce_sum, val_ce_sum = resume["train_ce_sum"], resume["val_ce_sum"]
-            train_batch, val_batch = resume["train_batch"], resume["val_batch"]
-        if phase == "train":
-            architecture.train()
-            architecture.set_trace_phase(f"training/epoch_{epoch:02d}")
-            train_loader.sampler.set_epoch(epoch, len(train_metrics_buffer))
-            optimizer.zero_grad(set_to_none=True)
-            group_stays = 0
-            with (architecture.trace_dir / "traces.jsonl").open("a") as traces:
-                progress = tqdm(train_loader, total=batches, initial=train_batch,
-                                desc=f"Train epoch {epoch}/{args.epochs}", unit="batch")
-                for batch_number, batch in enumerate(progress, train_batch + 1):
-                    output = architecture.forward_batch(batch)
-                    loss = F.nll_loss(output["log_probabilities"], _targets(args, batch, architecture.bridge.device))
-                    if not torch.isfinite(loss):
-                        raise RuntimeError("Nonfinite native training CE.")
-                    (loss * len(batch)).backward()
-                    group_stays += len(batch)
-                    train_ce_sum += float(loss.detach()) * len(batch)
-                    rows = _attach_labels(output["results"], batch)
-                    train_metrics_buffer.extend(rows)
-                    if args.native_trace_every == 0 or batch_number % args.native_trace_every == 0:
-                        for row in rows:
-                            traces.write(json.dumps(row, allow_nan=False) + "\n")
-                        traces.flush()
-                    train_batch = batch_number
-                    if batch_number % args.gradient_accumulation_steps == 0 or batch_number == batches:
-                        for parameter in parameters:
-                            if parameter.grad is not None:
-                                parameter.grad.div_(group_stays)
-                        norm = torch.nn.utils.clip_grad_norm_(parameters, args.max_grad_norm, error_if_nonfinite=True)
-                        if not gradients_checked:
-                            mapping = {key: (None if value.grad is None else float(value.grad.norm()))
-                                       for key, value in architecture.blocks.named_parameters()}
-                            if not any(value is not None and value > 0 for value in mapping.values()):
-                                raise RuntimeError("No gradient reached the learned modules.")
-                            if any(p.grad is not None for p in architecture.model.parameters()):
-                                raise RuntimeError("Frozen Qwen accumulated weight gradients.")
-                            save_json(root / "first_batch_gradients.json", mapping)
-                            gradients_checked = True
-                        optimizer.step()
-                        scheduler.step()
-                        optimizer.zero_grad(set_to_none=True)
-                        group_stays = 0
-                        update += 1
-                        wandb_run.log({"optimizer/updates": update, "optimizer/lr": scheduler.get_last_lr()[0],
-                            "optimizer/gradient_norm": float(norm), "epoch": epoch})
-                        if update % args.checkpoint_every_updates == 0:
-                            checkpoint(epoch, "train")
-                    wandb_run.log({"epoch": epoch, "train_batch/cross_entropy": float(loss.detach()),
-                                   "train_batch/examples_seen": len(train_metrics_buffer), "optimizer/updates": update})
-                    progress.set_postfix(ce=f"{float(loss.detach()):.4f}", updates=update)
-                    del output, loss
-            checkpoint(epoch, "val")
-        architecture.eval()
-        architecture.set_trace_phase(f"validation/epoch_{epoch:02d}")
-        val_loader.sampler.set_epoch(epoch, len(val_metrics_buffer))
-        val_batches = math.ceil(len(val_loader.dataset) / args.inference_batch_size)
-        with torch.no_grad(), (architecture.trace_dir / "predictions.jsonl").open("a") as predictions:
-            progress = tqdm(val_loader, total=val_batches, initial=val_batch, desc=f"Validate epoch {epoch}", unit="batch")
-            for batch_number, batch in enumerate(progress, val_batch + 1):
-                output = architecture.forward_batch(batch)
-                val_ce_sum += float(F.nll_loss(output["log_probabilities"], _targets(args, batch, architecture.bridge.device), reduction="sum"))
-                rows = _attach_labels(output["results"], batch)
-                val_metrics_buffer.extend(rows)
-                if args.native_trace_every == 0 or batch_number % args.native_trace_every == 0:
-                    for row in rows:
-                        predictions.write(json.dumps(row, allow_nan=False) + "\n")
-                    predictions.flush()
-                val_batch = batch_number
-                if batch_number % args.checkpoint_every_updates == 0:
-                    checkpoint(epoch, "val")
-        _, labels, _, probabilities, _ = val_metrics_buffer.arrays()
-        auc = float(roc_auc_score(labels, probabilities))
-        train_metrics = _epoch_metrics(train_metrics_buffer, args.task, args.ece_bins)
-        val_metrics = _epoch_metrics(val_metrics_buffer, args.task, args.ece_bins)
-        improved = auc > best_auc
-        if improved:
-            best_auc, best_epoch = auc, epoch
-        if auc > patience_auc + args.early_stopping_min_delta:
-            patience_auc, stale = auc, 0
-        else:
-            stale += 1
-        record = {"epoch": epoch, "optimizer_updates": update, "train_cross_entropy": train_ce_sum / len(train_metrics_buffer),
-            "validation_cross_entropy": val_ce_sum / len(val_metrics_buffer), "validation_auroc": auc,
-            "best_validation_auroc": best_auc, "best_epoch": best_epoch, "epochs_without_improvement": stale,
-            "train_examples": len(train_metrics_buffer), "validation_examples": len(val_metrics_buffer),
-            "train_metrics": train_metrics, "validation_metrics": val_metrics}
-        with (root / "history.jsonl").open("a") as handle:
-            handle.write(json.dumps(record, allow_nan=False) + "\n")
-        save_json(architecture.trace_dir / "epoch_metrics.json", record)
-        checkpoint(epoch, "epoch_complete", best=improved)
-        save_json(root / "best_checkpoint.json", {"checkpoint": str((root / "best.pt").resolve()),
-            "epoch": best_epoch, "validation_auroc": best_auc, "learning_rate": args.learning_rate})
-        wandb_run.log({"epoch": epoch, "train/cross_entropy": record["train_cross_entropy"],
-            "val/cross_entropy": record["validation_cross_entropy"], "val/best_auroc": best_auc,
-            "val/stale_epochs": stale, **{f"train/{key}": value for key, value in train_metrics.items() if value is not None},
-            **{f"val/{key}": value for key, value in val_metrics.items() if value is not None}})
-        print(json.dumps({key: value for key, value in record.items() if key not in {"train_metrics", "validation_metrics"}}), flush=True)
-        last_epoch, resume = epoch, None
-        if args.early_stopping_patience and stale >= args.early_stopping_patience:
-            break
-    summary = {"status": "completed", "last_epoch": last_epoch, "best_epoch": best_epoch,
-        "best_validation_auroc": best_auc, "learning_rate": args.learning_rate,
-        "checkpoint": str((root / "best.pt").resolve()), "identity": identity, "training_metadata": metadata}
-    save_json(root / "training_summary.json", summary)
-    wandb_run.summary.update(best_validation_auroc=best_auc, best_epoch=best_epoch,
-                             best_checkpoint=str((root / "best.pt").resolve()), optimizer_updates=update)
-    return summary
+def latcom_stage1_weights(update, total_updates):
+    """Approved explicit linear schedules; these are not a reported paper rule."""
+    if type(update) is not int or type(total_updates) is not int or total_updates < 1 or not 0 <= update < total_updates:
+        raise ValueError("Use a zero based optimizer update within the planned Stage 1 update count.")
+    fraction = update / max(1, total_updates - 1)
+    return {"contrast": 0.01 + (0.5 - 0.01) * fraction,
+            "alignment": 0.01 + (0.2 - 0.01) * fraction}
 
 
 def select_best(runs_root, output, expected_trials=5):
@@ -625,6 +470,503 @@ def select_best(runs_root, output, expected_trials=5):
     save_json(output, selection)
     print(json.dumps(selection, indent=2), flush=True)
     return selection
+
+
+# Baseline training targets and optimizer
+
+def sha256(path):
+    value = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for part in iter(lambda: handle.read(1 << 20), b""):
+            value.update(part)
+    return value.hexdigest()
+
+
+def training_identity(args, loader):
+    if args.dataset == "critical_mm":
+        source = dict(loader.dataset.provenance)
+        source.pop("seed", None)
+    else:
+        source = json.loads((Path(args.output_dir) / "cohorts/train.json").read_text())
+        source.pop("seed", None)
+    return {"source": source, "model_id": args.model_id, "model_revision": args.model_revision,
+            "task": args.task, "modalities": args.modalities, "teacher_seed": 42,
+            "teacher_max_tokens": args.max_new_tokens, "teacher_known_outcomes": "training only",
+            "diagnosis_names_sha256": diagnosis_mapping_sha256(args.diagnosis_names_csv) if args.diagnosis_names_csv else None}
+
+
+def prepare_targets(args, model, processor, train_loader):
+    """Generate source plans and supervised rationales without visiting validation/test."""
+    root = Path(args.output_dir)
+    if not len(train_loader.dataset):
+        raise ValueError("Target preparation requires a nonempty training cohort.")
+    path = root / "targets.sqlite"
+    if path.exists():
+        raise FileExistsError("Existing targets were preserved; use their completed manifest or a fresh directory.")
+    engine = NativeEngine(model, processor, args)
+    model.eval().requires_grad_(False)
+    identity = training_identity(args, train_loader)
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE targets (sample_id TEXT PRIMARY KEY, stay_id TEXT NOT NULL, source_count INTEGER NOT NULL, payload TEXT NOT NULL)")
+    count = 0
+    available_count = 0
+    with torch.no_grad():
+        for batch in train_loader:
+            for patient in batch:
+                key = sample_key(patient)
+                seed = int(hashlib.sha256(("42:" + key).encode()).hexdigest()[:8], 16)
+                torch.manual_seed(seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(seed)
+                outcome = "Yes" if patient["labels"][LABEL_KEYS[args.task]] else "No"
+                clean = {k: v for k, v in patient.items() if k not in {"labels", "label", "ground_truth"}}
+                record = {"sample_id": key, "stay_id": str(patient["stay_id"]), "plans": {}, "rationales": {},
+                          "available_modalities": list(patient["available_modalities"])}
+                for modality in args.modalities:
+                    access = {modality: "all"}
+                    source = engine.generate(messages(clean, args.task, access, agent=modality, instruction=PLAN))
+                    record["plans"][modality] = {"ids": source["ids"], "text": source["text"]}
+                    if modality in patient["available_modalities"]:
+                        target = engine.generate(messages(clean, args.task, access, agent=modality, instruction=TEACHER, outcome=outcome))
+                        if not target["text"].strip():
+                            raise RuntimeError("Empty rationale target for " + key + "/" + modality)
+                        record["rationales"][modality] = target["text"].strip()
+                combined = engine.generate(messages(clean, args.task, {m: "all" for m in args.modalities},
+                                                     instruction=TEACHER, outcome=outcome))
+                if not combined["text"].strip():
+                    raise RuntimeError("Empty combined rationale target for " + key)
+                record["rationales"]["all"] = combined["text"].strip()
+                source_count = len(patient["available_modalities"])
+                available_count += int(source_count > 0)
+                db.execute("INSERT INTO targets VALUES (?, ?, ?, ?)", (key, str(patient["stay_id"]), source_count, json.dumps(record)))
+                count += 1
+            db.commit()
+            print(json.dumps({"phase": "prepare", "completed_training_examples": count}), flush=True)
+    if count != len(train_loader.dataset):
+        raise RuntimeError("Teacher preparation did not cover the complete training cohort.")
+    db.close()
+    result = {"status": "completed", "protocol": "clinical_training_targets_v1", "identity": identity,
+              "database": str(path.resolve()), "database_sha256": sha256(path), "training_examples": count,
+              "stage1_eligible_examples": available_count, "stage1_no_available_source": count - available_count,
+              "teacher_provenance": engine.bridge.provenance(), "usage": engine.usage,
+              "validation_or_test_outcomes_used": False}
+    (root / "target_manifest.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
+class TargetBank:
+    def __init__(self, path, expected_identity):
+        self.manifest = json.loads(artifact(path, "target_manifest.json").read_text())
+        if self.manifest.get("status") != "completed" or self.manifest.get("protocol") != "clinical_training_targets_v1" or self.manifest.get("identity") != expected_identity:
+            raise ValueError("Teacher targets do not match this training cohort and backbone.")
+        database = Path(self.manifest["database"])
+        if sha256(database) != self.manifest["database_sha256"]:
+            raise ValueError("Teacher target database changed after preparation.")
+        self.db = sqlite3.connect("file:" + quote(str(database)) + "?mode=ro", uri=True)
+
+    def get(self, patient):
+        row = self.db.execute("SELECT stay_id, payload FROM targets WHERE sample_id=?", (sample_key(patient),)).fetchone()
+        if row is None or row[0] != str(patient["stay_id"]):
+            raise KeyError("Missing or mismatched training teacher target: " + sample_key(patient))
+        return json.loads(row[1])
+
+    def close(self):
+        self.db.close()
+
+def adamw_chunk(weight, gradient, first, second, *, step, lr, betas, eps, decay):
+    beta1, beta2 = betas
+    first.mul_(beta1).add_(gradient, alpha=1-beta1)
+    second.mul_(beta2).addcmul_(gradient, gradient, value=1-beta2)
+    denominator = second.sqrt().div_(math.sqrt(1-beta2**step)).add_(eps)
+    weight.mul_(1-lr*decay).addcdiv_(first, denominator, value=-lr/(1-beta1**step))
+
+
+class FP32MasterAdamW(torch.optim.Optimizer):
+    """Keep small updates in FP32 and copy weights back to native model dtype.
+
+    Chunking bounds temporary FP32 gradient/denominator storage. Each parameter's
+    original gradient is released after its update. Master weights and moments
+    live on CPU under the explicit offload profile. Update equations are AdamW.
+    """
+    def __init__(self, params, lr, betas=(.9, .999), eps=1e-8, weight_decay=0., chunk_elements=1 << 20, state_device="cpu"):
+        super().__init__(params, dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay))
+        self.chunk_elements = chunk_elements
+        self.state_device = state_device
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        if closure is not None:
+            raise ValueError("This optimizer does not accept a closure.")
+        for group in self.param_groups:
+            for parameter in group["params"]:
+                if parameter.grad is None:
+                    continue
+                if parameter.grad.is_sparse:
+                    raise ValueError("FP32 master AdamW requires dense gradients.")
+                state = self.state[parameter]
+                if not state:
+                    state["master"] = parameter.detach().to(device=self.state_device, dtype=torch.float32, copy=True, memory_format=torch.contiguous_format)
+                    state["first"] = torch.zeros_like(state["master"])
+                    state["second"] = torch.zeros_like(state["master"])
+                    state["step"] = 0
+                state["step"] += 1
+                gradient = parameter.grad.detach().reshape(-1)
+                master, first, second = [state[key].view(-1) for key in ("master", "first", "second")]
+                for start in range(0, master.numel(), self.chunk_elements):
+                    end = min(start+self.chunk_elements, master.numel())
+                    adamw_chunk(master[start:end], gradient[start:end].to(device=master.device, dtype=torch.float32), first[start:end], second[start:end],
+                                step=state["step"], lr=group["lr"], betas=group["betas"], eps=group["eps"], decay=group["weight_decay"])
+                parameter.copy_(state["master"])
+                parameter.grad = None
+        return None
+
+
+# Baseline training phases
+
+def binary_target(architecture, patient):
+    yes = patient["labels"][LABEL_KEYS[architecture.args.task]]
+    return [architecture.engine.yes_id if yes else architecture.engine.no_id]
+
+
+def token_ce(output, ids):
+    target = torch.tensor(ids, device=output["logits"].device)
+    return F.cross_entropy(output["logits"].float(), target)
+
+
+def js_divergence(left, right):
+    """Tokenwise Jensen Shannon divergence in nats over the entire vocabulary."""
+    p = left.float().softmax(-1).clamp_min(1e-8)
+    q = right.float().softmax(-1).clamp_min(1e-8)
+    mean = .5 * (p + q)
+    return .5 * ((p * (p.log() - mean.log())).sum(-1) + (q * (q.log() - mean.log())).sum(-1)).mean()
+
+
+def interlat_loss(architecture, patient, negative, bank):
+    record, wrong = bank.get(patient), bank.get(negative)
+    latent, plans, mismatched = [], [], []
+    for agent in architecture.agents:
+        ids = record["plans"][agent["id"]]["ids"]
+        hidden, _ = architecture.tools.interlat_send(patient, agent, ids)
+        other, _ = architecture.tools.interlat_send(negative, agent, wrong["plans"][agent["id"]]["ids"])
+        if len(other) < len(hidden):
+            other = other.repeat((math.ceil(len(hidden) / len(other)), 1))[:len(hidden)] + torch.randn_like(hidden) * .01
+        else:
+            other = other[:len(hidden)]
+        latent.append(hidden); mismatched.append(other); plans.extend(ids)
+    target = binary_target(architecture, patient)
+    with torch.no_grad():
+        negative_output = architecture.tools.interlat_receive(patient, torch.cat(mismatched), plans=plans, target=target, training=True)
+        plan_text = "\n".join(record["plans"][a["id"]]["text"] for a in architecture.agents)
+        plan_output = architecture.engine.features(messages(patient, architecture.args.task, {},
+                                                   incoming="<bop>\n" + plan_text + "\n<eop>"), target_ids=target)
+    normal = architecture.tools.interlat_receive(patient, torch.cat(latent), plans=plans, target=target, training=True)
+    module = architecture.blocks["interlat"]
+    logits = normal["logits"][None]
+    # Upstream helpers use these values only as a supervised-position mask.
+    # A neutral value avoids their Qwen-specific newline/control-token IDs.
+    labels = torch.zeros((1, len(target)), dtype=torch.long, device=logits.device)
+    attention = torch.ones_like(labels)
+    plan_loss = module.calculate_plan_similarity_loss(logits, plan_output["logits"][None], attention, attention, labels, labels)
+    contrast = module.calculate_random_contrast_loss(logits, negative_output["logits"][None], attention, attention, labels, labels)
+    module.adjust_weights_dynamically(contrast, plan_loss)
+    return token_ce(normal, target) + module.plan_similarity_weight * plan_loss + module.random_contrast_weight * contrast
+
+
+def recursive_inner_loss(architecture, patient, bank):
+    record = bank.get(patient)
+    losses = []
+    for agent in architecture.agents:
+        ids = record["plans"][agent["id"]]["ids"]
+        with torch.no_grad():
+            features = architecture.engine.features(messages(patient, architecture.args.task, agent["data_access"],
+                                                      agent=agent["id"], instruction=PLAN), target_ids=ids, need_logits=False)
+            target = architecture.engine.bridge.embed_tokens(ids).float()
+        aligned = architecture.blocks["inner"][agent["id"]](features["states"].to(dtype=architecture.engine.bridge.dtype)).float()
+        settings = architecture.system_card["training"]["recursive_inner"]
+        losses.append(settings["cosine_weight"] * (1 - F.cosine_similarity(aligned, target, dim=-1)).mean()
+                      + settings["mse_weight"] * F.mse_loss(aligned, target))
+    return torch.stack(losses).mean()
+
+
+def recursive_outer_loss(architecture, patient, bank):
+    record = bank.get(patient)
+    incoming = None
+    for _ in range(architecture.config["recursive_rounds"]):
+        for agent in architecture.agents:
+            hidden = architecture.tools.recursive_inner(patient, agent, incoming,
+                        target_ids=record["plans"][agent["id"]]["ids"])
+            incoming = architecture.tools.recursive_outer(agent["id"], hidden)
+    last = architecture.agents[-1]
+    ids = binary_target(architecture, patient)
+    output = architecture.engine.features(messages(patient, architecture.args.task, last["data_access"],
+                                               agent=last["id"], incoming="[[FINAL]]"), {"[[FINAL]]": hidden}, target_ids=ids)
+    return token_ce(output, ids)
+
+
+def latcom_loss(architecture, patient, negative, bank, update, total_updates):
+    stage1 = architecture.phase == "latcom_stage1"
+    record = bank.get(patient)
+    agents = [a for a in architecture.agents if a["id"] in patient["available_modalities"]]
+    if stage1 and not agents:
+        raise ValueError("LatCom has no available source modality for " + sample_key(patient))
+    groups = [[a] for a in agents] if stage1 else [agents]
+    losses = []
+    for group in groups:
+        with torch.no_grad():
+            sources = [(a["id"], architecture.tools.aligned_latent_rollout(patient, a, architecture.engine, architecture.alignment)[0]) for a in group]
+        compressed = architecture.tools.latcom_compress(patient, sources)
+        rationale = record["rationales"][group[0]["id"] if stage1 else "all"]
+        ids = architecture.engine.tokenizer.encode(rationale + "\nAnswer:", add_special_tokens=False) + binary_target(architecture, patient)
+        result = architecture.tools.latcom_receive(patient, compressed, ids)
+        task = token_ce(result, ids)
+        if not stage1:
+            losses.append(task)
+            continue
+        with torch.no_grad():
+            wrong = [(a["id"], architecture.tools.aligned_latent_rollout(negative, a, architecture.engine, architecture.alignment)[0]) for a in group]
+            full = torch.cat([value for _, value in sources])
+            reference = architecture.tools.latcom_receive(patient, full, ids)
+        wrong_compressed = architecture.tools.latcom_compress(patient, wrong)
+        wrong_result = architecture.tools.latcom_receive(patient, wrong_compressed, ids)
+        # The paper leaves the displayed negative score implicit. This explicit
+        # receiver-loss margin is recorded as an implementation choice.
+        contrast = F.softplus((task - token_ce(wrong_result, ids) + .57) / 1.0)
+        alignment = js_divergence(result["logits"], reference["logits"].detach())
+        alignment = alignment + .3 * (compressed.float().mean(0) - full.float().mean(0)).pow(2).sum()
+        weights = latcom_stage1_weights(min(update, total_updates-1), total_updates)
+        losses.append(task + weights["contrast"] * contrast + weights["alignment"] * alignment)
+    return torch.stack(losses).mean()
+
+
+def negative_example(patient, batch, dataset, rng):
+    """Use a different training stay, including for a final partial batch."""
+    candidates = [candidate for candidate in batch if str(candidate["stay_id"]) != str(patient["stay_id"])]
+    if candidates:
+        return rng.choice(candidates)
+    for _ in range(min(1000, len(dataset))):
+        candidate = dataset[rng.randrange(len(dataset))]
+        if str(candidate["stay_id"]) != str(patient["stay_id"]):
+            return candidate
+    raise ValueError("A distinct training stay is required for the contrastive negative.")
+
+
+def stage1_batches(loader, size):
+    """Stage 1 has one or more available sources; retain empty-source cases in Stage 2/test."""
+    pending = []
+    for batch in loader:
+        for patient in batch:
+            if patient["available_modalities"]:
+                pending.append(patient)
+            if len(pending) == size:
+                yield pending
+                pending = []
+    if pending:
+        yield pending
+
+
+def audit_gradients(architecture):
+    """Require every trained component family to receive a real gradient."""
+    if architecture.method == "interlat":
+        groups = {"receiver": list(architecture.model.parameters()),
+                  "communication_adapter": [p for name, p in architecture.blocks["interlat"].named_parameters()
+                                            if not name.startswith("base_model.")]}
+        frozen = architecture.sender.model
+    elif architecture.method == "latcom":
+        groups = {"compressor_backbone": list(architecture.compressor.model.model.parameters()),
+                  "slots": list(architecture.blocks["slots"].parameters())}
+        frozen = architecture.model
+    else:
+        kind = "inner" if architecture.phase == "recursive_inner" else "outer"
+        groups = {kind + "_" + name: list(module.parameters()) for name, module in architecture.blocks[kind].items()}
+        frozen = architecture.model
+    result = {}
+    for name, parameters in groups.items():
+        result[name] = any(p.grad is not None and bool(torch.any(p.grad != 0)) for p in parameters)
+        if not result[name]:
+            raise RuntimeError("No nonzero gradient reached baseline component " + name)
+    if any(p.requires_grad or p.grad is not None for p in frozen.parameters()):
+        raise RuntimeError("A frozen baseline backbone acquired trainable weights or gradients.")
+    return result
+
+
+def save_checkpoint(architecture, root, metadata, epoch, score):
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    state = {key: value.detach().cpu() for key, value in architecture.blocks.state_dict().items()
+             if not key.startswith("interlat.base_model.")}
+    torch.save(state, root / "adapters.pt")
+    model_path = None
+    if architecture.method in {"interlat", "latcom"}:
+        trained = architecture.model if architecture.method == "interlat" else architecture.compressor.model
+        model_path = root / "model"
+        trained.save_pretrained(model_path, safe_serialization=True, max_shard_size="4GB")
+        processor = architecture.processor if architecture.method == "interlat" else architecture.compressor.processor
+        processor.save_pretrained(model_path)
+    args = architecture.args
+    value = {"status": "completed", "protocol": "clinical_latent_baselines_v1", "method": architecture.method,
+             "phase": architecture.phase, "card_signature": signature(architecture.system_card),
+             "model_id": args.model_id, "task": args.task, "dataset": args.dataset,
+             "cohort": getattr(args, "cohort", None), "seed": args.seed,
+             "epoch": epoch, "validation_auroc": score, "metadata": metadata,
+             "adapter_path": "adapters.pt", "model_path": "model" if model_path else None}
+    save_json(root / "baseline_checkpoint.json", value)
+
+
+def baseline_update_budget(settings, eligible_examples, batch_size):
+    """Native max_updates overrides epoch count and repeats complete data passes."""
+    per_epoch = math.ceil(math.ceil(eligible_examples / batch_size) / settings["gradient_accumulation_steps"])
+    if per_epoch < 1:
+        raise ValueError("Baseline training requires nonempty batches.")
+    fixed = settings.get("max_updates")
+    planned = fixed or per_epoch * settings["epochs"]
+    epochs = math.ceil(planned / per_epoch) if fixed else settings["epochs"]
+    return planned, epochs
+
+
+def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
+    if not len(train_loader.dataset) or not len(val_loader.dataset):
+        raise ValueError("Baseline training requires nonempty train and validation cohorts.")
+    if args.resume_from_checkpoint:
+        raise ValueError("Baseline optimizer resume is not implemented; no checkpoint was silently restarted.")
+    phase = architecture.phase
+    allowed_initial = {"recursive_outer": "recursive_inner", "latcom_stage2": "latcom_stage1"}
+    if phase in allowed_initial and (not architecture.saved or architecture.saved["phase"] != allowed_initial[phase]):
+        raise ValueError("This phase requires the completed " + allowed_initial[phase] + " checkpoint.")
+    if not args.baseline_targets:
+        raise ValueError("Baseline training requires the completed shared training targets.")
+    bank = TargetBank(args.baseline_targets, training_identity(args, train_loader))
+    teacher = architecture.sender if architecture.method == "interlat" else architecture.engine
+    if teacher.bridge.provenance()["resolved_revision"] != bank.manifest["teacher_provenance"]["resolved_revision"]:
+        raise ValueError("The frozen sender revision differs from target preparation.")
+    settings = architecture.system_card["training"][phase]
+    parameters = architecture.trainable_parameters()
+    if not parameters:
+        raise ValueError("The selected training phase has no trainable parameters.")
+    full_backbone = phase in {"interlat", "latcom_stage1", "latcom_stage2"}
+    optimizer_type = FP32MasterAdamW if full_backbone else torch.optim.AdamW
+    optimizer = optimizer_type(parameters, lr=settings["learning_rate"],
+                                 betas=tuple(settings.get("betas", [.9, .999])),
+                                 eps=1e-8, weight_decay=settings.get("weight_decay", 0.0))
+    accumulation = settings["gradient_accumulation_steps"]
+    eligible = bank.manifest["stage1_eligible_examples"] if phase == "latcom_stage1" else len(train_loader.dataset)
+    if not eligible:
+        raise ValueError("This training phase has no eligible examples.")
+    planned, training_epochs = baseline_update_budget(settings, eligible, args.batch_size)
+    warmup = settings.get("warmup_steps", int(settings.get("warmup_ratio", .03) * planned))
+    def schedule(step):
+        if step < warmup:
+            return step / max(1, warmup)
+        fraction = min(1, (step-warmup) / max(1, planned-warmup))
+        return 1-fraction if settings.get("scheduler") == "linear" else .5 * (1 + math.cos(math.pi * fraction))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule)
+    metadata = {"training_method": architecture.method, "phase": phase, "train_target": phase,
+                "num_train_samples": len(train_loader.dataset), "num_val_samples": len(val_loader.dataset),
+                "trainable_parameters": sum(p.numel() for p in parameters), "settings": settings,
+                "target_database_sha256": bank.manifest["database_sha256"], "patient_microbatch": 1,
+                "logical_batch_size": args.batch_size, "gradient_accumulation_steps": accumulation,
+                "optimizer_precision": "BF16 forward weights; CPU FP32 master weights and moments" if full_backbone else "BF16 adapters and AdamW states; FP32 loss calculations",
+                "partial_batches_retained": True, "optimizer_resume_supported": False,
+                "phase_eligible_examples": eligible, "phase_ineligible_no_available_source": len(train_loader.dataset)-eligible,
+                "planned_optimizer_updates": planned, "maximum_data_passes": training_epochs,
+                "native_backbone": architecture.engine.bridge.provenance(), "clinical_adaptations": architecture.system_card["provenance"]}
+    metadata["learned_parameters"] = sum(p.numel() for p in architecture.blocks.parameters())
+    if phase == "recursive_inner":
+        metadata["learned_parameters"] = sum(p.numel() for p in architecture.blocks["inner"].parameters())
+    if architecture.compressor is not None:
+        metadata["learned_parameters"] += sum(p.numel() for p in architecture.compressor.model.model.parameters())
+    root = Path(args.output_dir)
+    if (root / "training_summary.json").exists():
+        raise FileExistsError("Existing training output was preserved.")
+    save_json(root / "training_metadata.json", metadata)
+    best, stale, updates, rng = -math.inf, 0, 0, random.Random(args.seed)
+    try:
+        for epoch in range(1, training_epochs+1):
+            sampler = getattr(train_loader, "sampler", None)
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
+            architecture.train()
+            total_loss, examples = 0.0, 0
+            iterator = iter(stage1_batches(train_loader, args.batch_size) if phase == "latcom_stage1" else train_loader)
+            while True:
+                group = list(itertools.islice(iterator, accumulation))
+                if not group:
+                    break
+                count = sum(len(batch) for batch in group)
+                negative_pool = [patient for batch in group for patient in batch]
+                optimizer.zero_grad(set_to_none=True)
+                for batch in group:
+                    for patient in batch:
+                        architecture.tools.begin(patient)
+                        negative = negative_example(patient, negative_pool, train_loader.dataset, rng) if phase in {"interlat", "latcom_stage1"} else None
+                        if phase == "interlat":
+                            loss = interlat_loss(architecture, patient, negative, bank)
+                        elif phase == "recursive_inner":
+                            loss = recursive_inner_loss(architecture, patient, bank)
+                        elif phase == "recursive_outer":
+                            loss = recursive_outer_loss(architecture, patient, bank)
+                        else:
+                            loss = latcom_loss(architecture, patient, negative, bank, updates, planned)
+                        if not torch.isfinite(loss):
+                            raise RuntimeError("Nonfinite baseline loss at " + sample_key(patient))
+                        (loss / count).backward()
+                        total_loss += float(loss.detach()); examples += 1
+                if not any(p.grad is not None and bool(torch.any(p.grad != 0)) for p in parameters):
+                    raise RuntimeError("The training phase produced no nonzero parameter gradient.")
+                if updates == 0:
+                    metadata["first_update_gradient_families"] = audit_gradients(architecture)
+                    save_json(root / "training_metadata.json", metadata)
+                norm = torch.nn.utils.clip_grad_norm_(parameters, settings.get("max_grad_norm", 1.0), error_if_nonfinite=True)
+                optimizer.step(); scheduler.step(); updates += 1
+                if wandb_run is not None:
+                    wandb_run.log({"train/mean_loss": total_loss/examples, "train/updates": updates, "train/gradient_norm": float(norm)})
+                if updates >= planned:
+                    break
+            architecture.eval()
+            if phase == "recursive_inner":
+                # Official inner training is a warm start, not an end task predictor.
+                score, selection = None, -total_loss / examples
+            else:
+                labels, probabilities = [], []
+                seen = set()
+                with torch.no_grad():
+                    for batch in val_loader:
+                        rows = architecture.predict_batch(batch)
+                        if len(rows) != len(batch):
+                            raise RuntimeError("Baseline validation lost an example.")
+                        for patient, row in zip(batch, rows):
+                            key = sample_key(patient)
+                            if row["sample_id"] != key or key in seen:
+                                raise RuntimeError("Baseline validation sample identity changed.")
+                            seen.add(key)
+                            labels.append(patient["labels"][LABEL_KEYS[args.task]])
+                            probabilities.append(row["predictions"][PROBABILITY_KEYS[args.task]])
+                if len(seen) != len(val_loader.dataset) or set(labels) != {0, 1}:
+                    raise ValueError("Complete validation with both classes is required.")
+                score = selection = float(roc_auc_score(labels, probabilities))
+            improved = selection > best
+            if improved:
+                best, stale = selection, 0
+                save_checkpoint(architecture, root / "best", metadata, epoch, score)
+            else:
+                stale += 1
+            record = {"epoch": epoch, "mean_training_loss": total_loss/examples, "validation_auroc": score,
+                      "updates": updates, "train_examples": examples, "improved": improved}
+            with (root / "history.jsonl").open("a") as handle:
+                handle.write(json.dumps(record) + "\n")
+            print(json.dumps({"phase": phase, **record}), flush=True)
+            patience = settings.get("early_stopping_patience", 0)
+            if updates >= planned or (not settings.get("max_updates") and patience and stale >= patience):
+                break
+        save_json(root / "training_summary.json", {"status": "completed", "phase": phase,
+                    "checkpoint": str((root / "best/baseline_checkpoint.json").resolve()), "metadata": metadata,
+                    "updates": updates, "best_validation_auroc": best if phase != "recursive_inner" else None,
+                    "inner_selection": "training alignment loss" if phase == "recursive_inner" else None})
+    except Exception as error:
+        save_json(root / "training_failure.json", {"phase": phase, "updates": updates,
+                    "error_type": type(error).__name__, "error": str(error)})
+        raise
+    finally:
+        bank.close()
 
 
 if __name__ == "__main__":

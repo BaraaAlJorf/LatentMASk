@@ -1,0 +1,50 @@
+{
+  "schema_version": 4,
+  "name": "mimic_single_agent_hop3",
+  "description": "Frozen modality agents with learned connection queries initialized from N(0, 0.02^2). One shared query serves self and peers in the shared ablation.",
+  "execution_mode": "communication_vectors",
+  "agents": [
+    {
+      "id": "single",
+      "data_access": {
+        "ehr": "all",
+        "cxr": "all",
+        "rr": "all",
+        "ps": "all"
+      },
+      "tools": [
+        "predict"
+      ]
+    }
+  ],
+  "vectors": {
+    "hops": 3,
+    "self_connections": true,
+    "peer_connections": false,
+    "shared_outgoing": false,
+    "initialization": "gaussian_0.02",
+    "initialization_seed": null,
+    "loss_reduction": "mean_agent_full_vocabulary_ce"
+  },
+  "training": {
+    "epochs": 40,
+    "early_stopping_patience": 3,
+    "batch_size": 3,
+    "inference_batch_size": 3,
+    "gradient_accumulation_steps": 1,
+    "weight_decay": 0.0,
+    "optimizer": "adamw",
+    "lr_scheduler": "linear",
+    "warmup_ratio": 0.03,
+    "max_grad_norm": 1.0,
+    "gradient_checkpointing": true,
+    "num_train_samples": "all",
+    "num_val_samples": "all",
+    "train_complete_cases_only": false,
+    "selection_metric": "auroc"
+  },
+  "provenance": {
+    "design": "User approved recipient queries and self messages; loss averaged over agents. Shared ablation broadcasts one vector to self and peers.",
+    "baseline": false
+  }
+}

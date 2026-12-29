@@ -1,0 +1,141 @@
+{
+  "schema_version": 5,
+  "description": "Clinical adaptation using modality experts and the declared native baseline tools.",
+  "execution_mode": "latent_baseline",
+  "method": "latcom",
+  "baseline": {
+    "latent_steps": 40,
+    "slots": 64,
+    "alignment_ridge": 1e-05,
+    "slot_initialization": "gaussian_0.02"
+  },
+  "training": {
+    "latcom_stage1": {
+      "epochs": 1,
+      "batch_size": 16,
+      "gradient_accumulation_steps": 4,
+      "learning_rate": 2e-05,
+      "weight_decay": 0.01,
+      "warmup_ratio": 0.05,
+      "betas": [
+        0.9,
+        0.95
+      ],
+      "epoch_budget_source": "Declared clinical budget: one complete pass per stage; an epoch count was not established in the audited paper.",
+      "optimizer_state_device": "cpu",
+      "frozen_counterpart": "explicit CPU weight streaming with saved tensors on CPU",
+      "scheduler": "cosine"
+    },
+    "latcom_stage2": {
+      "epochs": 1,
+      "batch_size": 16,
+      "gradient_accumulation_steps": 4,
+      "learning_rate": 1e-05,
+      "weight_decay": 0.01,
+      "warmup_ratio": 0.05,
+      "betas": [
+        0.9,
+        0.95
+      ],
+      "epoch_budget_source": "Declared clinical budget: one complete pass per stage; an epoch count was not established in the audited paper.",
+      "optimizer_state_device": "cpu",
+      "frozen_counterpart": "explicit CPU weight streaming with saved tensors on CPU",
+      "scheduler": "cosine"
+    }
+  },
+  "provenance": {
+    "clinical_roles": "One expert per modality; no planner, critic or solver roles.",
+    "final_prediction": "Reasoning before Answer: only for LatCom; direct Yes/No scoring for the other methods.",
+    "source": "Paper reconstruction with approved clinical adaptation",
+    "teacher": "Frozen same backbone; label-free plans for Interlat and RecursiveMAS. LatCom rationale targets use training evidence and known training outcomes only.",
+    "data_retention": "All selected training examples and final partial batches are retained. No raw input truncation.",
+    "method_adaptation": "Available modalities separately in Stage 1; jointly in Stage 2; no gold-source replacement contrast. Linear Stage 1 weights. Explicit receiver-loss negative margin score. One clinical pass per stage is a declared budget, not a reported epoch count.",
+    "missing_sources": "Stage 1 uses only examples with available evidence. Stage 2 and inference retain empty-source cases using task-conditioned compressor slots, without fabricated sender evidence.",
+    "optimization_source": "Paper Table 6: stage 1 LR 2e-5, stage 2 LR 1e-5, cosine, 5% warmup, weight decay 0.01. One pass per stage is a declared clinical budget; the paper gives no epoch count."
+  },
+  "name": "LatCom",
+  "layouts": {
+    "mimic": {
+      "agents": [
+        {
+          "id": "ehr",
+          "data_access": {
+            "ehr": "all"
+          },
+          "tools": [
+            "aligned_latent_rollout"
+          ]
+        },
+        {
+          "id": "cxr",
+          "data_access": {
+            "cxr": "all"
+          },
+          "tools": [
+            "aligned_latent_rollout"
+          ]
+        },
+        {
+          "id": "rr",
+          "data_access": {
+            "rr": "all"
+          },
+          "tools": [
+            "aligned_latent_rollout"
+          ]
+        },
+        {
+          "id": "ps",
+          "data_access": {
+            "ps": "all"
+          },
+          "tools": [
+            "aligned_latent_rollout"
+          ]
+        },
+        {
+          "id": "predictor",
+          "data_access": {},
+          "tools": [
+            "latcom_compress",
+            "latcom_receive",
+            "predict"
+          ]
+        }
+      ],
+      "name": "LatCom_mimic"
+    },
+    "ehr_dx": {
+      "agents": [
+        {
+          "id": "ehr",
+          "data_access": {
+            "ehr": "all"
+          },
+          "tools": [
+            "aligned_latent_rollout"
+          ]
+        },
+        {
+          "id": "dx",
+          "data_access": {
+            "dx": "all"
+          },
+          "tools": [
+            "aligned_latent_rollout"
+          ]
+        },
+        {
+          "id": "predictor",
+          "data_access": {},
+          "tools": [
+            "latcom_compress",
+            "latcom_receive",
+            "predict"
+          ]
+        }
+      ],
+      "name": "LatCom_ehr_dx"
+    }
+  }
+}

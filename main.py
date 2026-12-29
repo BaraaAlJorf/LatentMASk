@@ -12,7 +12,7 @@ from tqdm import tqdm
 
 from arguments import args_parser, validate_args
 from backbones import load_backbone, is_oom_error
-from data_utils import load_training_data, load_inference_data
+from data.data_utils import load_training_data, load_inference_data
 from agent_architectures import resolve_system_card, build_architecture
 from evaluation import evaluate_predictions
 
@@ -41,8 +41,11 @@ def get_training_metadata(args):
 
     if args.mode == "train":
         metadata = dict(vars(args))
-        if getattr(args, "resolved_system_card", {}).get("execution_mode") == "latent":
-            metadata.update(train_target="information_blocks", adapter_method=None,
+        if getattr(args, "resolved_system_card", {}).get("execution_mode") == "latent_baseline":
+            metadata.update(training_method=args.resolved_system_card["method"], train_target=args.baseline_phase,
+                            adapter_method=None, lora_rank=None, lora_alpha=None)
+        if getattr(args, "resolved_system_card", {}).get("execution_mode") == "communication_vectors":
+            metadata.update(train_target=("communication_vectors" if args.resolved_system_card["execution_mode"] == "communication_vectors" else "information_blocks"), adapter_method=None,
                             lora_rank=None, lora_alpha=None)
         return metadata
 
@@ -138,6 +141,12 @@ def build_run_name(args):
 
 
 def load_architecture(args):
+    if args.resolved_system_card.get("execution_mode") == "latent_baseline":
+        args.native_frozen_cpu_offload = (args.resolved_system_card["method"] == "latcom" and args.mode == "train")
+    if args.resolved_system_card.get("execution_mode") == "latent_baseline" and args.resolved_system_card["method"] == "interlat" and args.mode == "inference":
+        from tools import checkpoint_info
+        args.native_weights_path = checkpoint_info(args.latent_checkpoint)["model_path"]
+        args.native_processor_from_weights = True
     model, processor = load_backbone(args)
 
     return build_architecture(
@@ -151,12 +160,21 @@ def load_architecture(args):
 def training_pipeline(args, wandb_run):
     """Train agents for supervised comparison experiments."""
 
-    from training import train
+    from training import train_vectors
 
     train_loader, val_loader = load_training_data(args)
+    if args.resolved_system_card["execution_mode"] == "latent_baseline":
+        if args.baseline_phase == "prepare":
+            from training import prepare_targets
+            model, processor = load_backbone(args)
+            return prepare_targets(args, model, processor, train_loader)
+        from training import train_baseline
+        architecture = load_architecture(args)
+        return train_baseline(args, architecture, train_loader, val_loader, wandb_run)
     architecture = load_architecture(args)
 
-    return train(
+    trainer = train_vectors
+    return trainer(
         args=args,
         architecture=architecture,
         train_loader=train_loader,
@@ -176,11 +194,13 @@ def inference_pipeline(args, wandb_run):
     if native:
         from evaluation import PredictionBuffer
         predictors = [a["id"] for a in architecture.system_card["agents"] if "predict" in a["tools"]]
-        results = PredictionBuffer(len(loader.dataset), args.task, predictors)
+        results = PredictionBuffer(len(loader.dataset), args.task, predictors,
+            aggregation=architecture.system_card.get("aggregation", "mean"))
         wandb_run.summary["native_data"] = loader.dataset.provenance
     else:
         results = []
     seen_stays = set()
+    usage_totals, active_seconds = {}, 0.0
 
     predictions_path = os.path.join(
         args.output_dir,
@@ -213,7 +233,16 @@ def inference_pipeline(args, wandb_run):
                     for patient in batch
                 ]
 
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                active_started = time.perf_counter()
                 batch_results = architecture.predict_batch(inputs)
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                active_seconds += time.perf_counter() - active_started
+                if hasattr(architecture, "last_batch_usage"):
+                    for key, value in architecture.last_batch_usage.items():
+                        usage_totals[key] = usage_totals.get(key, 0) + value
 
                 if len(batch_results) != len(batch):
                     raise RuntimeError(
@@ -245,6 +274,8 @@ def inference_pipeline(args, wandb_run):
                         )
 
                     result = dict(prediction)
+                    if prediction.get("omitted_agents") or not prediction.get("prediction_available", True):
+                        raise RuntimeError(f"Incomplete prediction for {sample_id}; the run stops without aggregate metrics.")
 
                     result["ground_truth"] = dict(patient["labels"])
                     result["available_modalities"] = (
@@ -275,6 +306,8 @@ def inference_pipeline(args, wandb_run):
 
     if not results:
         raise RuntimeError("Inference produced no results.")
+    if len(results) != len(loader.dataset):
+        raise RuntimeError("Inference did not cover every selected example.")
 
     wandb_run.summary["prediction_seconds"] = (
         time.perf_counter() - started
@@ -290,6 +323,13 @@ def inference_pipeline(args, wandb_run):
         bootstraps=args.bootstraps,
         seed=args.seed,
     )
+    blocks = getattr(architecture, "blocks", None)
+    metrics["trainable_parameters"] = sum(p.numel() for p in blocks.parameters() if p.requires_grad) if blocks is not None else 0
+    if hasattr(architecture, "learned_parameter_count"):
+        metrics["trainable_parameters"] = architecture.learned_parameter_count
+    if usage_totals:
+        metrics["usage"] = usage_totals
+    metrics["active_inference_seconds"] = active_seconds
 
     save_json(
         os.path.join(args.output_dir, "metrics.json"),
@@ -322,10 +362,31 @@ def main():
     # Resolve a supplied card or one of the four architecture presets.
     args.resolved_system_card = resolve_system_card(args)
     args.system_name = args.resolved_system_card["name"]
-    if args.dataset == "critical_mm" and args.resolved_system_card["execution_mode"] not in {"latent", "latent_mas_paper"}:
-        raise ValueError("Use the native latent cards in System_Cards/Latent_Ablations/Native.")
-
-    if args.resolved_system_card["execution_mode"] == "latent":
+    if args.resolved_system_card["execution_mode"] == "latent_baseline":
+        method = args.resolved_system_card["method"]
+        phases = {"interlat": {"interlat"}, "latcom": {"latcom_stage1", "latcom_stage2"},
+                  "recursivemas": {"recursive_inner", "recursive_outer"}, "latentmas": set()}
+        if args.mode == "train":
+            if args.training_method != "baselines" or args.baseline_phase not in phases[method] | {"prepare"}:
+                raise ValueError("Select an explicit training phase for this baseline with --training_method baselines.")
+            if args.baseline_phase == "prepare":
+                if args.seed != 42 or args.baseline_initial or args.latent_checkpoint:
+                    raise ValueError("Shared target preparation uses teacher seed 42 and the original frozen backbone.")
+            else:
+                if args.resume_from_checkpoint:
+                    raise ValueError("Baseline optimizer resume is not supported; no silent restart was performed.")
+                needs_initial = args.baseline_phase in {"latcom_stage2", "recursive_outer"}
+                if bool(args.baseline_initial) != needs_initial:
+                    raise ValueError("Only the second training stage loads --baseline_initial from its completed predecessor.")
+                settings = args.resolved_system_card["training"][args.baseline_phase]
+                args.batch_size = settings["batch_size"]
+                args.learning_rate = settings["learning_rate"]
+                args.epochs = settings["epochs"]
+                args.gradient_accumulation_steps = settings["gradient_accumulation_steps"]
+                args.gradient_checkpointing = True
+        elif args.training_method != "none" or args.baseline_phase or (bool(args.latent_checkpoint) != (method != "latentmas")):
+            raise ValueError("Inference uses --training_method none and a final trained checkpoint, except training free LatentMAS.")
+    if args.resolved_system_card["execution_mode"] == "communication_vectors":
         # Explicit CLI options override card training defaults.
         option_dest = {flag: action.dest for action in parser._actions for flag in action.option_strings}
         explicit = {option_dest[token.split("=", 1)[0]] for token in sys.argv[1:]
@@ -343,14 +404,24 @@ def main():
                     value = action.type(value)
                 setattr(args, name, value)
             validate_args(args)
-            if args.training_method != "latent":
-                raise ValueError("Use --training_method latent for vector training.")
+            expected = "vectors"
+            if args.training_method != expected:
+                raise ValueError(f"Use --training_method {expected} for this architecture.")
         elif not args.latent_checkpoint:
             raise ValueError("Latent inference requires --latent_checkpoint.")
 
-    if args.resolved_system_card["execution_mode"] == "latent_mas_paper":
-        if args.mode != "inference" or args.training_method != "none" or args.latent_checkpoint or args.agent_checkpoints:
-            raise ValueError("Paper LatentMAS is inference-only, without learned checkpoints: use --training_method none.")
+    if args.resolved_system_card["execution_mode"] == "communication_vectors":
+        if args.batch_size != 3 or args.inference_batch_size != 3:
+            raise ValueError("Communication-vector runs retain patient batch size 3.")
+        if args.mode == "train":
+            from training import load_rates
+            if not args.learning_rate_manifest or args.learning_rate_index not in range(5):
+                raise ValueError("Training requires one shared --learning_rate_manifest and --learning_rate_index 0..4.")
+            selected_rate = load_rates(args.learning_rate_manifest)[args.learning_rate_index]
+            if "learning_rate" in explicit and args.learning_rate != selected_rate:
+                raise ValueError("Explicit --learning_rate conflicts with the selected shared manifest entry.")
+            args.learning_rate = selected_rate
+
     args.training_metadata = get_training_metadata(args)
     args.run_name = build_run_name(args)
 

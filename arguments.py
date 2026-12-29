@@ -63,6 +63,8 @@ def args_parser():
     data = parser.add_argument_group("Data and stay sampling")
     data.add_argument("--data_dir", default=None,
                       help="Directory containing train.jsonl, val.jsonl and test.jsonl.")
+    data.add_argument("--los_label_provenance", default="builtin",
+                      help="builtin uses the confirmed ICU LOS definition embedded in data_utils; a custom JSON path is also supported.")
     for split in ("train", "val", "test"):
         data.add_argument(f"--{split}_data_path", default=None)
         data.add_argument(f"--num_{split}_samples", type=sample_count, default="all",
@@ -81,6 +83,8 @@ def args_parser():
     native.add_argument("--fold", type=nonnegative_int, default=0)
     native.add_argument("--hourly_history_hours", type=nonnegative_int, default=25)
     native.add_argument("--native_ram_cache_mb", type=positive_int, default=128)
+    native.add_argument("--diagnosis_names_csv", default="builtin",
+        help="builtin uses the supplied diagnosis mapping embedded in data_utils; a custom CSV path is also supported.")
     native.add_argument("--checkpoint_every_updates", type=positive_int, default=100)
     native.add_argument("--native_trace_every", type=nonnegative_int, default=0,
         help="0 saves all native training traces; N saves every Nth batch plus all metrics. Test traces are always saved.")
@@ -98,16 +102,24 @@ def args_parser():
     backbone.add_argument("--model_id", default="Qwen/Qwen2.5-VL-7B-Instruct")
     backbone.add_argument("--processor_id", default=None)
     backbone.add_argument("--model_revision", default=None)
+    backbone.add_argument("--hf_cache", default=None,
+        help="Existing Hugging Face cache. New backbones load cached files only.")
     backbone.add_argument("--dtype", default="auto")
     backbone.add_argument("--device_map", default="auto")
+    backbone.add_argument("--max_memory_per_gpu", default=None,
+                          help="Explicit weight placement budget such as 40GiB; no automatic OOM adjustment.")
     backbone.add_argument("--trust_remote_code",
                           action=argparse.BooleanOptionalAction, default=True)
 
     training = parser.add_argument_group("Model weight training")
-    training.add_argument("--training_method", default="none",
-                          help="none for frozen candidate evaluation; sft for supervised training.")
+    training.add_argument("--training_method", default="none", choices=["none", "vectors", "baselines"],
+                          help="none for inference, vectors for the proposal, baselines for baseline training phases.")
     training.add_argument("--train_target", default="agents")
     training.add_argument("--learning_rate", type=positive_float, default=1e-4)
+    training.add_argument("--learning_rate_manifest", default=None,
+        help="One frozen five-rate manifest shared across every new proposal and ablation.")
+    training.add_argument("--learning_rate_index", type=nonnegative_int, default=None,
+        help="Zero based index 0 through 4 in the shared manifest.")
     training.add_argument("--batch_size", type=positive_int, default=3)
     training.add_argument("--inference_batch_size", type=positive_int, default=3)
     training.add_argument("--gradient_accumulation_steps", type=positive_int, default=1)
@@ -148,6 +160,13 @@ def args_parser():
                         help="Shared frozen evidence cache; reuse it across learning rates.")
     latent.add_argument("--prepare_latent_cache", action="store_true",
                         help="Prepare train and validation features without optimizer updates.")
+    latent.add_argument("--query_initialization", choices=["distinct_token_embeddings", "gaussian_0.02"], default=None,
+                        help="Explicit unresolved choice for the new method; no default is selected.")
+    latent.add_argument("--query_initialization_seed", type=int, default=None,
+                        help="Defaults to the run seed when a new vector card leaves this unspecified.")
+    latent.add_argument("--baseline_phase", choices=["prepare", "interlat", "recursive_inner", "recursive_outer", "latcom_stage1", "latcom_stage2"], default=None)
+    latent.add_argument("--baseline_targets", default=None, help="Completed shared training target preparation directory.")
+    latent.add_argument("--baseline_initial", default=None, help="Completed preceding baseline training phase.")
 
     generation = parser.add_argument_group("Generation defaults")
     generation.add_argument("--do_sample", action=argparse.BooleanOptionalAction, default=False)

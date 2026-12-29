@@ -9,9 +9,9 @@ import json
 from pathlib import Path
 import sys
 
-from data_utils import EHR_VARIABLES, MODALITIES, get_modality_view
+from data.data_utils import EHR_VARIABLES, MODALITIES, LABEL_KEYS, PROBABILITY_KEYS, get_modality_view
 from tools import (AGGREGATE, SCHEDULE, TOOL_NAMES, Toolbox, check_fields,
-                   generation_settings, nonempty_text)
+                   generation_settings, nonempty_text, resolve_card_layout)
 
 CARD_FIELDS = {"schema_version", "name", "description", "execution_mode", "entry_agent", "agents", "edges",
                "aggregation", "schedule", "schedule_repeats", "early_consensus", "provenance" , "communication", "latent_content"}
@@ -25,12 +25,15 @@ def _positive_integer(value, name):
 
 
 def validate_system_card(card, args):
-    if isinstance(card, dict) and card.get("execution_mode") == "latent_mas_paper":
-        from latent import validate_paper_card
-        return validate_paper_card(card, args)
-    if isinstance(card, dict) and card.get("execution_mode") == "latent":
-        from latent import validate_latent_card
-        return validate_latent_card(card, args)
+    card = resolve_card_layout(card, args)
+    if isinstance(card, dict) and card.get("execution_mode") == "latent_baseline":
+        from tools import validate_card
+        return validate_card(card, args)
+    if isinstance(card, dict) and card.get("execution_mode") == "communication_vectors":
+        from tools import validate_vector_card
+        return validate_vector_card(card, args)
+    if isinstance(card, dict) and card.get("execution_mode") in {"latent", "latent_mas_paper"}:
+        raise ValueError("Use the current proposal or baseline cards in System_Cards.")
     card = deepcopy(card)
     check_fields(card, CARD_FIELDS, "system card", {"name", "agents"})
     nonempty_text(card["name"], "system name")
@@ -44,21 +47,8 @@ def validate_system_card(card, args):
         raise ValueError("Aggregation must be the mean of all permitted predictors.")
     communication = card.get("communication", "text")
     
-    if communication not in {"text", "latent"}:
-        raise ValueError("communication must be text or latent.")
-    
-    if communication == "latent":
-        from frozen_latent import validate_frozen_settings
-    
-        card["latent_content"] = validate_frozen_settings(
-            card.get("latent_content", {}),
-            args,
-        )
-    
-    elif "latent_content" in card:
-        raise ValueError(
-            "latent_content requires communication=latent."
-        )
+    if communication != "text" or "latent_content" in card:
+        raise ValueError("Text cards use communication=text; use current baseline cards for latent methods.")
     agents = card["agents"]
     if not isinstance(agents, list) or not agents:
         raise ValueError("agents must be a nonempty list.")
@@ -139,16 +129,7 @@ class AgentArchitecture:
     def __init__(self, args, model, processor, system_card):
         self.args, self.model, self.processor = args, model, processor
         self.system_card = validate_system_card(system_card, args)
-        if self.system_card.get("communication", "text") == "latent":
-            from frozen_latent import FrozenLatentToolbox
-        
-            self.tools = FrozenLatentToolbox(
-                args, model, processor, self.system_card
-            )
-        else:
-            self.tools = Toolbox(
-                args, model, processor, self.system_card
-            )
+        self.tools = Toolbox(args, model, processor, self.system_card)
         self.training = False
 
     def train(self, mode=True):
@@ -186,10 +167,10 @@ class AgentArchitecture:
     def _finish(self, state):
         probability, values = self.tools.aggregate(state)
         state["phase"] = "completed"
-        label_key, prob_key = (("los_7", "los_probability") if self.args.task == "los"
-                              else ("in_hospital_mortality_48hr", "mortality_probability"))
+        label_key, prob_key = LABEL_KEYS[self.args.task], PROBABILITY_KEYS[self.args.task]
         self.tools.event(state, "stay_completed", prediction_available=probability is not None)
         return {"stay_id": state["patient"]["stay_id"], "subject_id": state["patient"].get("subject_id"),
+            **({"sample_id": str(state["patient"]["sample_id"]), "prediction_hour": state["patient"]["prediction_hour"]} if "sample_id" in state["patient"] else {}),
             "task": self.args.task, "prediction_available": probability is not None,
             "prediction_failure": None if probability is not None else "No valid predictor remained.",
             "predictions": {label_key: int(probability >= .5) if probability is not None else None, prob_key: probability},
@@ -293,9 +274,10 @@ class AgentArchitecture:
             self._enter_finalization(state, "walk_complete")
 
     def predict_batch(self, batch):
-        ids = [str(p["stay_id"]) for p in batch]
+        ids = [str(p.get("sample_id", p["stay_id"])) for p in batch]
         if len(set(ids)) != len(ids):
-            raise ValueError("Duplicate stay IDs in a batch.")
+            raise ValueError("Duplicate prediction example IDs in a batch.")
+        self.tools.batch_usage = {}
         states = [self.tools.new_state(p) for p in batch]
         results = {}
         try:
@@ -305,11 +287,12 @@ class AgentArchitecture:
             while len(results) < len(states):
                 groups = defaultdict(list)
                 for state in states:
-                    if state["stay_id"] in results:
+                    key = state["sample_id"]
+                    if key in results:
                         continue
                     result = self._advance(state)
                     if result is not None:
-                        results[state["stay_id"]] = result
+                        results[key] = result
                     else:
                         groups[state["active_agent"]].append(state)
                 for agent_id, group in groups.items():
@@ -319,21 +302,20 @@ class AgentArchitecture:
                         self._handoff(state, agent_id, output)
         except Exception as error:
             for state in states:
-                if state["stay_id"] not in results:
+                if state["sample_id"] not in results:
                     self.tools.event(state, "stay_failed", state["active_agent"], error_type=type(error).__name__, error=str(error))
             raise
+        self.last_batch_usage = dict(self.tools.batch_usage)
         return [results[key] for key in ids]
 
 
 
 def build_architecture(args, model, processor, system_card=None):
     card = system_card if system_card is not None else resolve_system_card(args)
-    if card.get("execution_mode") == "latent_mas_paper":
-        from latent import PaperLatentArchitecture
-        return PaperLatentArchitecture(args, model, processor, card)
-    if card.get("execution_mode") == "latent":
-        from latent import LatentArchitecture, MaskArchitecture
-        kind = card.get("latent", {}).get("variant", "continuous_tools")
-        architecture = MaskArchitecture if kind in {"dynamic_masks", "static_masks"} else LatentArchitecture
-        return architecture(args, model, processor, card)
+    if card.get("execution_mode") == "latent_baseline":
+        from tools import BaselineArchitecture
+        return BaselineArchitecture(args, model, processor, card)
+    if card.get("execution_mode") == "communication_vectors":
+        from tools import VectorArchitecture
+        return VectorArchitecture(args, model, processor, card)
     return AgentArchitecture(args, model, processor, card)

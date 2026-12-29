@@ -1,0 +1,80 @@
+{
+  "schema_version": 3,
+  "execution_mode": "schedule",
+  "schedule": [
+    "predictor"
+  ],
+  "schedule_repeats": 1,
+  "early_consensus": false,
+  "edges": [],
+  "aggregation": "mean",
+  "provenance": {
+    "implementation": "existing card based tools",
+    "final_prediction": "direct Yes/No",
+    "source": "uploaded AgentRx direct prompt reference",
+    "backbone_results_reused": false
+  },
+  "name": "SingleAgent",
+  "layouts": {
+    "mimic": {
+      "agents": [
+        {
+          "id": "predictor",
+          "tools": [
+            "predict"
+          ],
+          "data_access": {
+            "ehr": "all",
+            "cxr": "all",
+            "rr": "all",
+            "ps": "all"
+          },
+          "initial_reads": [
+            "ehr",
+            "cxr",
+            "rr",
+            "ps"
+          ],
+          "max_rounds": 1,
+          "generation": {
+            "do_sample": false,
+            "max_new_tokens": 512
+          },
+          "system_access": "local",
+          "missingness_access": false,
+          "memory_access": false
+        }
+      ],
+      "description": "One frozen multimodal agent reads all permitted modalities and predicts directly without an assessment generation.",
+      "name": "SingleAgent_mimic"
+    },
+    "ehr_dx": {
+      "agents": [
+        {
+          "id": "predictor",
+          "tools": [
+            "predict"
+          ],
+          "data_access": {
+            "ehr": "all",
+            "dx": "all"
+          },
+          "initial_reads": [
+            "ehr",
+            "dx"
+          ],
+          "max_rounds": 1,
+          "generation": {
+            "do_sample": false,
+            "max_new_tokens": 512
+          },
+          "system_access": "local",
+          "missingness_access": false,
+          "memory_access": false
+        }
+      ],
+      "description": "One frozen agent reads EHR and diagnoses and directly scores the approved question.",
+      "name": "SingleAgent_ehr_dx"
+    }
+  }
+}

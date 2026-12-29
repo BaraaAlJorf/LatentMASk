@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "distribution": "log_uniform",
+  "sampling_seed": 20261228,
+  "lower": 0.00015,
+  "upper": 0.0006,
+  "learning_rates": [
+    0.0002651527066508965,
+    0.00030738850348860716,
+    0.00017005246738082132,
+    0.000295472288027176,
+    0.0002929302807579819
+  ],
+  "learning_rates_sha256": "596968638bdcbd9319348d1585a88967915457ea8a3d48011df2cac44f119e55",
+  "training_seeds": [
+    42,
+    77,
+    273
+  ],
+  "scope": "Exactly this LR list must be reused for all proposal variants and ablations"
+}
