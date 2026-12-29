@@ -23,13 +23,15 @@ AGENTI_ACCOUNT="${AGENTI_ACCOUNT:-ccs}"
 AGENTI_GPU_PARTITION="${AGENTI_GPU_PARTITION:-nvidia}"
 AGENTI_GRES_TYPE="${AGENTI_GRES_TYPE:-a100}"
 AGENTI_CONSTRAINT="${AGENTI_CONSTRAINT:-80g}"
-AGENTI_JOB_TIME="${AGENTI_JOB_TIME:-6-00:00:00}"
+# Queue-specific walltimes: regular must be strictly below four days.
+AGENTI_SHAMOUT_TIME="${AGENTI_SHAMOUT_TIME:-6-00:00:00}"
+AGENTI_REGULAR_TIME="${AGENTI_REGULAR_TIME:-3-23:59:00}"
 AGENTI_SHAMOUT_QOS="${AGENTI_SHAMOUT_QOS:-shamout}"
 AGENTI_REGULAR_QOS="${AGENTI_REGULAR_QOS:-}"
 HF_CACHE="${AGENTI_HF_CACHE:-/scratch/baj321/hf_cache}"
 CRITICAL_MM_REPO="${AGENTI_CRITICAL_MM_REPO:-/scratch/baj321/critical-mm}"
 export AGENTI_REPO_DIR AGENTI_PYTHON AGENTI_ACCOUNT AGENTI_GPU_PARTITION AGENTI_GRES_TYPE
-export AGENTI_CONSTRAINT AGENTI_JOB_TIME AGENTI_SHAMOUT_QOS AGENTI_REGULAR_QOS
+export AGENTI_CONSTRAINT AGENTI_SHAMOUT_TIME AGENTI_REGULAR_TIME AGENTI_SHAMOUT_QOS AGENTI_REGULAR_QOS
 [[ -x "$AGENTI_PYTHON" ]] || { printf 'Python executable missing: %s\n' "$AGENTI_PYTHON" >&2; exit 1; }
 
 # Task | dataset | task argument | cohort | modalities | existing input directory
@@ -186,6 +188,37 @@ import sys
 from collections import Counter
 
 
+def walltime_minutes(value):
+    """Match Slurm's rounding of requested seconds up to whole minutes."""
+    text = str(value)
+    days = 0
+    if '-' in text:
+        prefix, text = text.split('-', 1)
+        days = int(prefix)
+        has_days = True
+    else:
+        has_days = False
+    parts = [int(part) for part in text.split(':')]
+    if any(part < 0 for part in parts) or days < 0 or len(parts) > 3:
+        raise ValueError('Invalid walltime: ' + str(value))
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+    elif len(parts) == 2 and not has_days:
+        hours, (minutes, seconds) = 0, parts
+    elif len(parts) == 2:
+        (hours, minutes), seconds = parts, 0
+    elif has_days:
+        hours, minutes, seconds = parts[0], 0, 0
+    else:
+        hours, minutes, seconds = 0, parts[0], 0
+    if seconds >= 60 or len(parts) == 3 and minutes >= 60:
+        raise ValueError('Invalid walltime: ' + str(value))
+    result = days * 1440 + hours * 60 + minutes + (seconds + 59) // 60
+    if result <= 0:
+        raise ValueError('Use a positive finite walltime')
+    return result
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -239,13 +272,19 @@ def read_plan(path, root):
 
 
 def config_from_environment():
+    shamout = os.environ['AGENTI_SHAMOUT_TIME']
+    regular = os.environ['AGENTI_REGULAR_TIME']
+    if walltime_minutes(shamout) > 6 * 1440:
+        raise ValueError('Shamout requests may not exceed six days')
+    if walltime_minutes(regular) >= 4 * 1440:
+        raise ValueError('Regular requests must be strictly below four days, including Slurm minute rounding')
     return {'python': os.environ['AGENTI_PYTHON'], 'account': os.environ['AGENTI_ACCOUNT'],
             'gpu_partition': os.environ['AGENTI_GPU_PARTITION'], 'gres_type': os.environ['AGENTI_GRES_TYPE'],
-            'constraint': os.environ['AGENTI_CONSTRAINT'], 'time': os.environ['AGENTI_JOB_TIME'],
+            'constraint': os.environ['AGENTI_CONSTRAINT'],
             'cpu_partition': 'compute', 'protocol': 'direct_slurm_dag_v1',
             'limits_enforced_by': 'Slurm',
-            'pools': {'shamout': {'qos': os.environ['AGENTI_SHAMOUT_QOS'], 'gpu_limit': 6},
-                      'regular': {'qos': os.environ['AGENTI_REGULAR_QOS'], 'gpu_limit': 10}}}
+            'pools': {'shamout': {'qos': os.environ['AGENTI_SHAMOUT_QOS'], 'gpu_limit': 6, 'time_limit': shamout},
+                      'regular': {'qos': os.environ['AGENTI_REGULAR_QOS'], 'gpu_limit': 10, 'time_limit': regular}}}
 
 
 def script_text(node, config):
@@ -290,7 +329,19 @@ def submit(nodes, config, directory):
     state_path = directory / 'state.json'
     state = json.loads(state_path.read_text()) if state_path.exists() else {'config': config, 'nodes': {}, 'events': []}
     if state['config'] != config:
-        raise ValueError('Submission settings differ from the existing saved ledger')
+        def without_times(value):
+            value = json.loads(json.dumps(value))
+            value.pop('time', None)
+            for pool in value['pools'].values():
+                pool.pop('time_limit', None)
+            return value
+        if without_times(state['config']) != without_times(config):
+            raise ValueError('Submission settings differ from the existing saved ledger')
+        for prior in state['nodes'].values():
+            previous_time = state['config']['pools'][prior['pool']].get('time_limit', state['config'].get('time'))
+            if previous_time and prior.get('job_id'):
+                prior.setdefault('time_limit', previous_time)
+        state['config'] = config
     all_names = set(state['nodes']) | {node['name'] for node in nodes}
     for node in nodes:
         if set(node['depends_on']) - all_names:
@@ -336,7 +387,7 @@ def submit(nodes, config, directory):
                 '--account=' + config['account'], '--partition=' + config['gpu_partition'],
                 '--gres=gpu:' + config['gres_type'] + ':' + str(node['gpus']),
                 '--cpus-per-task=' + str(node['cpus']), '--mem=' + str(node['host_memory_gb']) + 'G',
-                '--time=' + config['time'], '--job-name=ag_' + node['name'], '--chdir=' + node['cwd'],
+                '--time=' + config['pools'][pool]['time_limit'], '--job-name=ag_' + node['name'], '--chdir=' + node['cwd'],
                 '--output=' + str(stdout), '--error=' + str(stderr)]
         if config['constraint']:
             argv.append('--constraint=' + config['constraint'])
@@ -345,7 +396,7 @@ def submit(nodes, config, directory):
         if dependencies:
             argv.append('--dependency=afterok:' + ':'.join(dict.fromkeys(dependencies)))
         argv.append(str(script))
-        node.update(pool=pool, state='SUBMISSION_INTENT', stdout=str(stdout), stderr=str(stderr))
+        node.update(pool=pool, time_limit=config['pools'][pool]['time_limit'], state='SUBMISSION_INTENT', stdout=str(stdout), stderr=str(stderr))
         state['nodes'][node['name']] = node
         save(state_path, state)
         try:
@@ -367,6 +418,7 @@ def submit(nodes, config, directory):
             raise
         finally:
             save(state_path, state)
+    save(state_path, state)
     return {'submitted_gpu_jobs': submitted, 'reused_jobs': reused, 'controller_jobs': 0}
 
 
@@ -385,6 +437,7 @@ def main(argv=None):
                       'counts': dict(Counter(node['phase'] for node in nodes)),
                       'selection_steps_in_test_jobs': sum(node['select_before_test'] for node in nodes),
                       'pool_gpu_limits': {name: value['gpu_limit'] for name, value in config['pools'].items()},
+                      'pool_time_limits': {name: value['time_limit'] for name, value in config['pools'].items()},
                       'limits_enforced_by': 'Slurm', 'controller_jobs': 0,
                       'card_paths': sorted({node['card'] for node in nodes}), 'blockers': [], 'submitted': False}, indent=2), flush=True)
     if mode == 'submit':

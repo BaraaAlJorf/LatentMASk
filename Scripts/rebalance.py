@@ -17,6 +17,61 @@ ROOT = Path(__file__).resolve().parents[1]
 REBALANCE_MIN_GAIN_SECONDS = 300
 SUCCESS = {"COMPLETED"}
 FAILED = {"FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED", "SPECIAL_EXIT", "BLOCKED"}
+QUEUE_TIME_LIMITS = {"shamout": "6-00:00:00", "regular": "3-23:59:00"}
+
+
+def walltime_minutes(value):
+    """Compare requested durations at Slurm's whole-minute precision."""
+    text = str(value)
+    days = 0
+    has_days = '-' in text
+    if has_days:
+        prefix, text = text.split('-', 1)
+        days = int(prefix)
+    parts = [int(part) for part in text.split(':')]
+    if any(part < 0 for part in parts) or days < 0 or len(parts) > 3:
+        raise ValueError('Invalid walltime: ' + str(value))
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+    elif len(parts) == 2 and not has_days:
+        hours, (minutes, seconds) = 0, parts
+    elif len(parts) == 2:
+        (hours, minutes), seconds = parts, 0
+    elif has_days:
+        hours, minutes, seconds = parts[0], 0, 0
+    else:
+        hours, minutes, seconds = 0, parts[0], 0
+    if seconds >= 60 or len(parts) == 3 and minutes >= 60:
+        raise ValueError('Invalid walltime: ' + str(value))
+    result = days * 1440 + hours * 60 + minutes + (seconds + 59) // 60
+    if result <= 0:
+        raise ValueError('Use a positive finite walltime')
+    return result
+
+
+def queue_time_limit(config, pool):
+    value = config['pools'][pool].get('time_limit', QUEUE_TIME_LIMITS[pool])
+    minutes = walltime_minutes(value)
+    if pool == 'regular' and minutes >= 4 * 1440 or pool == 'shamout' and minutes > 6 * 1440:
+        raise ValueError('Invalid configured walltime for ' + pool)
+    return value
+
+
+def current_time_limit(node, config, job=None):
+    return ((job or {}).get('time_limit') or node.get('time_limit') or config.get('time')
+            or queue_time_limit(config, (job or node)['pool']))
+
+
+def destination_time_limit(node, pool, config):
+    before = current_time_limit(node, config)
+    maximum = queue_time_limit(config, pool)
+    return before if walltime_minutes(before) <= walltime_minutes(maximum) else maximum
+
+
+def destination_pool(node, job, config):
+    if walltime_minutes(current_time_limit(node, config, job)) > walltime_minutes(queue_time_limit(config, job['pool'])):
+        return job['pool']
+    return 'regular' if job['pool'] == 'shamout' else 'shamout'
 
 def now() -> str:
     """Use UTC timestamps in machine-readable pipeline state."""
@@ -58,13 +113,13 @@ def state_lock(directory):
 
 
 def gpu_job_arguments(node, pool, config, script):
-    """Use identical resource requests for real submission and queue estimates."""
+    """Estimate the unchanged GPU/CPU/memory request with legal destination walltime."""
     stdout, stderr = script.with_suffix(".out"), script.with_suffix(".err")
     argv = ["sbatch", "--parsable", "--kill-on-invalid-dep=yes", "--no-requeue", "--nodes=1", "--ntasks=1",
             "--account=" + config["account"], "--partition=" + config["gpu_partition"],
             "--gres=gpu:" + config["gres_type"] + ":" + str(node["gpus"]),
             "--cpus-per-task=" + str(node.get("cpus", 8 * node["gpus"])), "--mem=" + str(node.get("host_memory_gb", 96 * node["gpus"])) + "G",
-            "--time=" + config["time"], "--job-name=ag_" + node["name"],
+            "--time=" + destination_time_limit(node, pool, config), "--job-name=ag_" + node["name"],
             "--chdir=" + node["cwd"], "--output=" + str(stdout), "--error=" + str(stderr)]
     if config.get("constraint"):
         argv.append("--constraint=" + config["constraint"])
@@ -88,18 +143,19 @@ def live_queue(config):
         raise RuntimeError("USER is unset; cannot inspect owned queue jobs.")
     result = execute(["squeue", "--noheader", "--user", user, "--partition", config["gpu_partition"],
                       "--array", "--states=PENDING,RUNNING,SUSPENDED,COMPLETING,CONFIGURING",
-                      "--format=%i|%q|%T|%S|%R|%b|%j"])
+                      "--format=%i|%q|%T|%S|%R|%b|%j|%l"])
     if result.returncode:
         raise RuntimeError("Cannot read queues: " + result.stderr.strip())
     jobs = {}
     for line in result.stdout.splitlines():
         parts = line.strip().split("|")
-        if len(parts) != 7:
+        if len(parts) not in {7, 8}:
             raise RuntimeError("Unrecognized queue row: " + line)
-        job, qos, status, start, reason, gres, name = parts
+        job, qos, status, start, reason, gres, name = parts[:7]
         reason = reason.strip("()")
         jobs[job] = {"job_id": job, "qos": qos, "state": normalize_state(status), "start": start,
                      "reason": reason, "gpus": gpu_units(gres), "name": name,
+                     "time_limit": parts[7] if len(parts) == 8 else None,
                      "pool": "shamout" if qos == config["pools"]["shamout"]["qos"] else "regular"}
     return jobs
 
@@ -112,7 +168,7 @@ def timestamp(value):
 
 
 def estimate_queue_start(node, pool, config, directory):
-    """Ask Slurm about an unchanged resource profile without submitting a job."""
+    """Ask Slurm about the proposed destination request without submitting a job."""
     argv = gpu_job_arguments(node, pool, config, Path(directory) / "estimate.sh")[:-1]
     argv.remove("--parsable")
     result = execute([argv[0], "--test-only", *argv[1:], "--wrap=true"])
@@ -161,33 +217,43 @@ def balance_plan(state, snapshot, estimates, minimum_gain, observed_at=None):
         if job["name"] != "ag_" + node["name"] or job["gpus"] != node["gpus"]:
             skipped.append({"job_id": job["job_id"], "reason": "Live job identity or GPU request differs from saved experiment."})
             continue
-        destination = "regular" if job["pool"] == "shamout" else "shamout"
+        destination = destination_pool(node, job, config)
         if destination not in node.get("allowed_pools", ["shamout", "regular"]):
             continue
         if observed_at - node.get("last_queue_move_epoch", 0) < 600:
             skipped.append({"job_id": job["job_id"], "reason": "Ten minute cooldown after the previous queue move."})
             continue
-        if job["reason"].startswith(("JobHeld", "Dependency", "Invalid", "Bad", "Reservation")):
+        repair = destination == job['pool']
+        if (job["reason"].startswith(("JobHeld", "Invalid", "Bad", "Reservation"))
+                or job['reason'].startswith('Dependency') and not repair):
             skipped.append({"job_id": job["job_id"], "reason": "Pending reason requires attention: " + job["reason"]})
             continue
         estimate = estimates.get((node["name"], destination), {"available": False})
-        benefit = move_benefit(job, estimate, minimum_gain)
+        before_time = current_time_limit(node, config, job)
+        after_time = destination_time_limit({**node, 'pool': job['pool'], 'time_limit': before_time}, destination, config)
+        benefit = ({'seconds_saved': None, 'reason': 'Requested walltime exceeds the current queue limit.'}
+                   if repair else move_benefit(job, estimate, minimum_gain))
         if benefit is None:
             skipped.append({"job_id": job["job_id"], "reason": "No sufficiently earlier destination estimate."})
             continue
         candidates.append({"node": node["name"], "job_id": job["job_id"], "label": node["label"],
                            "from": job["pool"], "to": destination, "gpus": node["gpus"],
-                           "current_estimated_start": job["start"], "destination_estimated_start": estimate["start"], **benefit})
-    candidates.sort(key=lambda m: (-(m["seconds_saved"] if m["seconds_saved"] is not None else 0),
+                           "kind": 'walltime_fix' if repair else 'queue_move',
+                           "time_limit_before": before_time, "time_limit_after": after_time,
+                           "time_limit_reduced": walltime_minutes(after_time) < walltime_minutes(before_time),
+                           "current_estimated_start": job["start"], "destination_estimated_start": estimate.get("start"), **benefit})
+    candidates.sort(key=lambda m: (m['kind'] != 'walltime_fix', -(m["seconds_saved"] if m["seconds_saved"] is not None else 0),
                                    m["to"] != "shamout", -m["gpus"], m["job_id"]))
     moves = []
     for move in candidates:
-        if used[move["to"]] + move["gpus"] > config["pools"][move["to"]]["gpu_limit"]:
+        moving = move['from'] != move['to']
+        if moving and used[move["to"]] + move["gpus"] > config["pools"][move["to"]]["gpu_limit"]:
             skipped.append({"job_id": move["job_id"], "reason": "Destination GPU budget is already reserved."})
             continue
-        if not direct:
+        if moving and not direct:
             used[move["from"]] -= move["gpus"]
-        used[move["to"]] += move["gpus"]
+        if moving:
+            used[move["to"]] += move["gpus"]
         moves.append(move)
     return {"moves": moves, "skipped": skipped, "reserved_gpus_before": queue_usage(snapshot, include_pending=not direct), "reserved_gpus_after": used,
             "gpu_limits": {p: v["gpu_limit"] for p, v in config["pools"].items()},
@@ -241,6 +307,10 @@ def reconcile_queue_moves(state):
                 or details.get("UserId", "").split("(", 1)[0] != os.environ.get("USER")):
             raise RuntimeError("Cannot reconcile queue move: live job identity differs.")
         node["pool"] = "shamout" if details.get("QOS") == state["config"]["pools"]["shamout"]["qos"] else "regular"
+        if details.get('TimeLimit'):
+            node['time_limit'] = details['TimeLimit']
+        elif move.get('time_limit_after'):
+            raise RuntimeError('Cannot verify the updated walltime for job ' + node['job_id'])
         state["events"].append({"time": now(), "type": "queue_move_reconciled", "job_id": node["job_id"], "pool": node["pool"]})
         node.pop("queue_move_intent")
 
@@ -260,13 +330,14 @@ def rebalance(directory, apply=False, minimum_gain=REBALANCE_MIN_GAIN_SECONDS):
             job = snapshot.get(node.get("job_id"))
             if not job or job["state"] != "PENDING" or node["state"] in SUCCESS | FAILED:
                 continue
-            target = "regular" if job["pool"] == "shamout" else "shamout"
-            profile = (target, node["gpus"], node.get("cpus"), node.get("host_memory_gb"))
+            target = destination_pool(node, job, state['config'])
+            probe = {**node, 'pool': job['pool'], 'time_limit': current_time_limit(node, state['config'], job)}
+            profile = (target, node["gpus"], node.get("cpus"), node.get("host_memory_gb"), destination_time_limit(probe, target, state['config']))
             if profile not in cache:
-                cache[profile] = estimate_queue_start(node, target, state["config"], directory)
+                cache[profile] = estimate_queue_start(probe, target, state["config"], directory)
             estimates[node["name"], target] = cache[profile]
         report = balance_plan(state, snapshot, estimates, minimum_gain)
-        report.update(applied=[], preview=not apply, estimate_profiles=[{"pool": key[0], "gpus": key[1], **value} for key, value in cache.items()])
+        report.update(applied=[], preview=not apply, estimate_profiles=[{"pool": key[0], "gpus": key[1], 'time_limit': key[4], **value} for key, value in cache.items()])
         if apply:
             for proposal in report["moves"]:
                 # Refresh estimates and capacities for each action, not just the preview.
@@ -278,7 +349,11 @@ def rebalance(directory, apply=False, minimum_gain=REBALANCE_MIN_GAIN_SECONDS):
                     if row and row["state"] == "PENDING":
                         row["state"] = "CONFIGURING"
                 node = state["nodes"][proposal["node"]]
-                estimate = estimate_queue_start(node, proposal["to"], state["config"], directory)
+                live_job = live.get(node['job_id'])
+                if not live_job or live_job['state'] != 'PENDING':
+                    continue
+                probe = {**node, 'pool': live_job['pool'], 'time_limit': current_time_limit(node, state['config'], live_job)}
+                estimate = estimate_queue_start(probe, proposal["to"], state["config"], directory)
                 fresh = balance_plan({**state, "nodes": {node["name"]: node}}, capacity_live,
                                      {(node["name"], proposal["to"]): estimate}, minimum_gain)
                 if not fresh["moves"] or fresh["moves"][0]["to"] != proposal["to"]:
@@ -289,21 +364,28 @@ def rebalance(directory, apply=False, minimum_gain=REBALANCE_MIN_GAIN_SECONDS):
                 live_pool = "shamout" if details.get("QOS") == state["config"]["pools"]["shamout"]["qos"] else "regular"
                 if live_pool != proposal["from"]:
                     continue
-                node["queue_move_intent"] = {"from": proposal["from"], "to": proposal["to"], "created_at": now()}
+                move = fresh['moves'][0]
+                if details.get('TimeLimit') and walltime_minutes(details['TimeLimit']) != walltime_minutes(move['time_limit_before']):
+                    continue
+                node["queue_move_intent"] = {"from": proposal["from"], "to": proposal["to"],
+                                             'time_limit_after': move['time_limit_after'], "created_at": now()}
                 atomic_json(directory / "state.json", state)
-                result = execute(["scontrol", "update", "JobId=" + node["job_id"], "QOS=" + state["config"]["pools"][proposal["to"]]["qos"]])
+                command = ['scontrol', 'update', 'JobId=' + node['job_id'], 'TimeLimit=' + move['time_limit_after']]
+                if proposal['from'] != proposal['to']:
+                    command.append('QOS=' + state['config']['pools'][proposal['to']]['qos'])
+                result = execute(command)
                 # Preserve the intent until live QoS is verified, even on errors/timeouts.
                 reconcile_queue_moves(state)
-                if node["pool"] == proposal["to"]:
+                if node["pool"] == proposal["to"] and walltime_minutes(node['time_limit']) == walltime_minutes(move['time_limit_after']):
                     node["last_queue_move_epoch"] = time.time()
                     record = {"time": now(), "type": "queue_move", **fresh["moves"][0]}
                     report["applied"].append(record)
                     state["events"].append(record)
                 atomic_json(directory / "state.json", state)
                 if result.returncode:
-                    raise RuntimeError("Slurm rejected the QoS update; no job was cancelled or resubmitted: " + result.stderr.strip())
-                if node["pool"] != proposal["to"]:
-                    raise RuntimeError("Slurm did not retain the requested QoS; inspect job " + node["job_id"])
+                    raise RuntimeError("Slurm rejected the QoS/walltime update; no job was cancelled or resubmitted: " + result.stderr.strip())
+                if node["pool"] != proposal["to"] or walltime_minutes(node['time_limit']) != walltime_minutes(move['time_limit_after']):
+                    raise RuntimeError("Slurm did not retain the requested QoS/walltime; inspect job " + node["job_id"])
         return report
 
 
