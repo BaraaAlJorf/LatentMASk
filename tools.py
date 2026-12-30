@@ -2156,24 +2156,15 @@ class NativeEngine:
             if self.bridge.family == "gemma4":
                 inputs["position_ids"] = torch.arange(length, length + current, device=self.device)[None]
         self.bridge.check_length(length + inputs["input_ids"].shape[1])
-        def run(*values):
-            current_slots = dict(zip(slots, values))
-            if offloader is not None:
-                with offloader.saved_tensors():
-                    value = self.bridge._run(inputs, [locations], [current_slots], return_features=True,
-                                             use_cache=use_cache, past_key_values=cache, skip_head=not need_logits)
-            else:
-                value = self.bridge._run(inputs, [locations], [current_slots], return_features=True,
-                                         use_cache=use_cache, past_key_values=cache, skip_head=not need_logits)
-            return value["hidden"], value["answer_logits"], value["cache"]
         offloader = getattr(self.model, "_frozen_weight_offloader", None)
-        values = list(slots.values())
-        needs_grad = any(v.requires_grad for v in values) or any(p.requires_grad for p in self.model.parameters())
-        if self.bridge.checkpointing and torch.is_grad_enabled() and needs_grad and not use_cache and offloader is None:
-            from torch.utils.checkpoint import checkpoint
-            hidden, logits, returned_cache = checkpoint(run, *values, use_reentrant=False)
+        if offloader is not None:
+            with offloader.saved_tensors():
+                value = self.bridge._run(inputs, [locations], [slots], return_features=True,
+                                         use_cache=use_cache, past_key_values=cache, skip_head=not need_logits)
         else:
-            hidden, logits, returned_cache = run(*values)
+            value = self.bridge._run(inputs, [locations], [slots], return_features=True,
+                                     use_cache=use_cache, past_key_values=cache, skip_head=not need_logits)
+        hidden, logits, returned_cache = value["hidden"], value["answer_logits"], value["cache"]
         if use_cache and returned_cache is None:
             raise RuntimeError("The native model did not return its communication cache.")
         if use_cache and self.bridge.family == "qwen3_5":

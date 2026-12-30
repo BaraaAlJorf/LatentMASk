@@ -2297,8 +2297,29 @@ class ContinuousBackbone:
             return result
         hook = None
         original, had_override, ple_calls = None, False, []
+        layer_overrides = []
         try:
             hook = self.embedding.register_forward_hook(inject)
+            if self.checkpointing and torch.is_grad_enabled() and not use_cache and not hasattr(self.model, "_frozen_weight_offloader"):
+                from functools import partial
+                from torch.utils.checkpoint import checkpoint as _layer_checkpoint
+                from transformers.modeling_layers import GradientCheckpointingLayer
+                def _make_ckpt(mod, fn):
+                    def _ckpt_forward(*a, **kw):
+                        needs = (any(torch.is_tensor(x) and x.requires_grad for x in a)
+                                 or any(torch.is_tensor(v) and v.requires_grad for v in kw.values())
+                                 or any(p.requires_grad for p in mod.parameters()))
+                        if torch.is_grad_enabled() and needs:
+                            return _layer_checkpoint(partial(fn, **kw), *a, use_reentrant=False)
+                        return fn(*a, **kw)
+                    return _ckpt_forward
+                for module in self.core.modules():
+                    if isinstance(module, GradientCheckpointingLayer):
+                        had = "forward" in module.__dict__
+                        prev = module.__dict__.get("forward")
+                        orig_fn = module.forward
+                        module.forward = _make_ckpt(module, orig_fn)
+                        layer_overrides.append((module, had, prev))
             if self.has_ple:
                 original = self.language.get_per_layer_inputs
                 had_override = "get_per_layer_inputs" in self.language.__dict__
@@ -2341,6 +2362,11 @@ class ContinuousBackbone:
                                          for i, row in enumerate(locations)]}
             return (logits.float(), *selected)
         finally:
+            for module, had, prev in layer_overrides:
+                if had:
+                    module.forward = prev
+                else:
+                    delattr(module, "forward")
             if hook is not None:
                 hook.remove()
             if original is not None:
@@ -2365,16 +2391,7 @@ class ContinuousBackbone:
                     raise ValueError("Every continuous marker must occur exactly once in the patient's chat text.")
         inputs, images = self.prepare(messages_batch, check_length=False)
         inputs, locations = self._prepare_slots(inputs, slots_batch)
-        values = [value for slots in slots_batch for value in slots.values()]
-        def run(*current):
-            iterator = iter(current)
-            slots = [{name: next(iterator) for name in row} for row in slots_batch]
-            return self._run(inputs, locations, slots)
-        if self.checkpointing and torch.is_grad_enabled() and any(value.requires_grad for value in values):
-            from torch.utils.checkpoint import checkpoint
-            outputs = checkpoint(run, *values, use_reentrant=False)
-        else:
-            outputs = run(*values)
+        outputs = self._run(inputs, locations, slots_batch)
         logits, selected = outputs[0], iter(outputs[1:])
         if not bool(torch.isfinite(logits).all()):
             raise RuntimeError("Native answer logits contain NaN or infinity.")
