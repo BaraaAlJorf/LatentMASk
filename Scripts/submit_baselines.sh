@@ -103,7 +103,7 @@ common_arguments() {
     COMMON=(--dataset "$DATASET" --task "$TASK_ARGUMENT" --data_dir "$DATA_DIR"
         --modalities "${MODALITIES[@]}" --model_id "$MODEL_ID" --hf_cache "$HF_CACHE"
         --dtype bfloat16 --seed "$1" --batch_size 3 --inference_batch_size 3 --num_workers 4
-        --num_train_samples 1000 --num_val_samples 500 --num_test_samples all
+        --num_train_samples 500 --num_val_samples 250 --num_test_samples all
         --teacher_max_new_tokens 192 --prepare_batch_size 8
         --no-train_complete_cases_only --ece_bins 5 --bootstraps 0)
     if ((FROZEN_GPUS > 1)); then COMMON+=(--max_memory_per_gpu 30GiB); fi
@@ -139,6 +139,8 @@ for TASK_ROW in "${TASKS[@]}"; do
         done
         for SEED in "${SEEDS[@]}"; do
             matches "$SEED" "${SEED_FILTER[@]}" || continue
+            # Table 1 (MIMIC) runs all 3 seeds; Table 2 (external critical-mm cohorts) uses seed 42.
+            if [[ "$DATASET" == critical_mm && "$SEED" != "42" ]]; then continue; fi
             common_arguments "$SEED"
             for METHOD in "${METHODS[@]}"; do
                 matches "$METHOD" "${METHOD_FILTER[@]}" || continue

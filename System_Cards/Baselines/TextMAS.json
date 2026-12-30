@@ -35,7 +35,7 @@
           "generation": {
             "do_sample": true,
             "temperature": 0.6,
-            "max_new_tokens": 512
+            "max_new_tokens": 256
           },
           "system_access": "local",
           "missingness_access": true,
@@ -60,7 +60,7 @@
           "generation": {
             "do_sample": true,
             "temperature": 0.8,
-            "max_new_tokens": 512
+            "max_new_tokens": 256
           },
           "system_access": "local",
           "missingness_access": true,
@@ -85,7 +85,7 @@
           "generation": {
             "do_sample": true,
             "temperature": 1.0,
-            "max_new_tokens": 512
+            "max_new_tokens": 256
           },
           "system_access": "local",
           "missingness_access": true,
@@ -110,7 +110,7 @@
           "generation": {
             "do_sample": true,
             "temperature": 1.2,
-            "max_new_tokens": 512
+            "max_new_tokens": 256
           },
           "system_access": "local",
           "missingness_access": true,
@@ -196,7 +196,7 @@
           "generation": {
             "do_sample": true,
             "temperature": 0.6,
-            "max_new_tokens": 512
+            "max_new_tokens": 256
           },
           "system_access": "local",
           "missingness_access": true,
@@ -221,7 +221,7 @@
           "generation": {
             "do_sample": true,
             "temperature": 0.8,
-            "max_new_tokens": 512
+            "max_new_tokens": 256
           },
           "system_access": "local",
           "missingness_access": true,
