@@ -962,8 +962,28 @@ def get_model_and_processor(args):
     return model, processor
 
     
+def _ensure_c_compiler():
+    """Ensure Triton can find a working C compiler on minimal HPC compute nodes."""
+    if os.environ.get("CC"):
+        return
+    import shutil
+    if shutil.which("gcc") or shutil.which("clang"):
+        return
+    for candidate in (
+        "/share/apps/NYUAD5/gcc/9.2.0/bin/gcc",
+        "/share/apps/NYUAD5/gcc/11.5.0/bin/gcc",
+        "/share/apps/NYUAD5/gcc/12.2.0/bin/gcc",
+        "/share/apps/NYUAD5/gcc/13.2.0/bin/gcc",
+        "/share/apps/NYUAD5/gcc/15.2.0/bin/gcc",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            os.environ["CC"] = candidate
+            return
+
+
 def load_backbone(args):
     """Entry point used by main.py."""
+    _ensure_c_compiler()
     card = getattr(args, "resolved_system_card", {})
 
     native_text = (args.model_id in CONTINUOUS_MODELS
@@ -2018,6 +2038,7 @@ def _continuous_cache_dir(path, model_id):
 def load_continuous_backbone(args):
     """Load supported native models from the configured existing HF cache."""
     import transformers
+    _ensure_c_compiler()
     if args.model_id not in CONTINUOUS_MODELS:
         raise ValueError("The new communication method requires one of the five documented backbones.")
     factory = getattr(transformers, "AutoModelForMultimodalLM", None)

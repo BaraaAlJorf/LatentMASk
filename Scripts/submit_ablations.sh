@@ -302,6 +302,7 @@ def config_from_environment():
 
 def script_text(node, config):
     lines = ['#!/usr/bin/env bash', 'set -euo pipefail', 'cd -- ' + shlex.quote(node['cwd'])]
+    lines.append('if [[ -z "${CC:-}" ]] && ! command -v gcc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1 && [[ -x /share/apps/NYUAD5/gcc/9.2.0/bin/gcc ]]; then export CC=/share/apps/NYUAD5/gcc/9.2.0/bin/gcc; fi')
     if node['select_before_test']:
         # Selection is CPU work at the start of this existing GPU test job.
         root = Path(node['output_root'])

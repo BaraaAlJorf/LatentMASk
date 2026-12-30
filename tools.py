@@ -15,6 +15,8 @@ import sys
 import time
 from uuid import uuid4
 
+import numpy as np
+
 from backbones import generate_response, generate_yes_no_probability, is_oom_error
 from data.data_utils import EHR_VARIABLES, MODALITIES, get_modality_view
 
@@ -526,6 +528,10 @@ class Toolbox:
             return {key: self._safe(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
             return [self._safe(item) for item in value]
+        if isinstance(value, np.ndarray):
+            return {"ndarray_shape": list(value.shape), "dtype": str(value.dtype)}
+        if isinstance(value, np.generic):
+            return value.item()
         if hasattr(value, "size") and hasattr(value, "mode"):
             return {"image_reference": self.image_refs.get(id(value), {"size": list(value.size), "mode": value.mode})}
         return value
@@ -1933,6 +1939,22 @@ class FrozenWeightOffload:
                 self.hooks.append(module.register_forward_hook(self._after, with_kwargs=True, always_call=True))
             if atomic:
                 covered.update(owners[1:])
+        core = getattr(model, "model", None)
+        embed = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+        text_config = getattr(getattr(model, "config", None), "text_config", getattr(model, "config", None))
+        if core is not None and embed is not None and getattr(text_config, "hidden_size_per_layer_input", 0):
+            # Gemma4Model.forward reads language_model.embed_tokens.weight directly after embed_tokens returns.
+            embed_params = [(embed, key) for key, value in embed._parameters.items() if value is not None]
+            embed_bufs = [(embed, key) for key, value in embed._buffers.items() if value is not None]
+            if embed_params or embed_bufs:
+                if core in self.units:
+                    prev_params, prev_bufs = self.units[core]
+                    self.units[core] = (prev_params + embed_params, prev_bufs + embed_bufs)
+                else:
+                    self.pending[core] = []
+                    self.units[core] = (embed_params, embed_bufs)
+                    self.hooks.append(core.register_forward_pre_hook(self._before, with_kwargs=True))
+                    self.hooks.append(core.register_forward_hook(self._after, with_kwargs=True, always_call=True))
         model._offload_execution_device = self.device
         model._frozen_weight_offloader = self
 
