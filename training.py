@@ -1006,6 +1006,107 @@ def baseline_update_budget(settings, eligible_examples, batch_size):
     return planned, epochs
 
 
+def _validate_baseline(architecture, val_loader, task, val_cache):
+    """Run exact baseline validation, caching frozen sender rollouts and suspending CPU offload during eval."""
+    from contextlib import nullcontext
+    no_id, yes_id = architecture.engine.no_id, architecture.engine.yes_id
+    if architecture.method == "interlat" or (
+        architecture.method == "latcom" and hasattr(architecture.model, "_frozen_weight_offloader")
+    ):
+        cleaned = [
+            (
+                sample_key(patient),
+                int(patient["labels"][LABEL_KEYS[task]]),
+                {k: v for k, v in patient.items() if k not in {"labels", "ground_truth", "label"}},
+            )
+            for batch in val_loader
+            for patient in batch
+        ]
+        if architecture.method == "interlat":
+            if not val_cache:
+                offloader = getattr(architecture.sender.model, "_frozen_weight_offloader", None)
+                ctx = (
+                    offloader.suspend_for_eval(architecture.model, architecture.blocks)
+                    if offloader is not None
+                    else nullcontext()
+                )
+                with ctx:
+                    for key, _, clean in cleaned:
+                        architecture.tools.begin(clean)
+                        val_cache[key] = [
+                            architecture.tools.interlat_send(clean, agent)[0].detach().cpu()
+                            for agent in architecture.agents
+                        ]
+            labels, probabilities, seen = [], [], set()
+            for key, label, clean in cleaned:
+                if key in seen:
+                    raise RuntimeError("Baseline validation sample identity changed.")
+                seen.add(key)
+                architecture.tools.begin(clean)
+                latent = [tensor.to(device=architecture.engine.device, non_blocking=True) for tensor in val_cache[key]]
+                output = architecture.tools.interlat_receive(clean, torch.cat(latent))
+                probability = float(output["logits"][-1][[no_id, yes_id]].softmax(-1)[1])
+                if not 0 <= probability <= 1:
+                    raise RuntimeError("Invalid baseline probability.")
+                labels.append(label)
+                probabilities.append(probability)
+            return labels, probabilities, seen
+
+        offloader = architecture.model._frozen_weight_offloader
+        if not val_cache:
+            with offloader.suspend_for_eval(architecture.compressor.model, architecture.blocks):
+                for key, _, clean in cleaned:
+                    architecture.tools.begin(clean)
+                    val_cache[key] = [
+                        (
+                            agent["id"],
+                            architecture.tools.aligned_latent_rollout(
+                                clean, agent, architecture.engine, architecture.alignment
+                            )[0].detach().cpu(),
+                        )
+                        for agent in architecture.agents
+                        if agent["id"] in clean["available_modalities"]
+                    ]
+        compressed_by_key = {}
+        for key, _, clean in cleaned:
+            architecture.tools.begin(clean)
+            latents = [
+                (aid, tensor.to(device=architecture.compressor.device, non_blocking=True))
+                for aid, tensor in val_cache[key]
+            ]
+            compressed_by_key[key] = architecture.tools.latcom_compress(clean, latents).detach().cpu()
+        labels, probabilities, seen = [], [], set()
+        with offloader.suspend_for_eval(architecture.compressor.model, architecture.blocks):
+            for key, label, clean in cleaned:
+                if key in seen:
+                    raise RuntimeError("Baseline validation sample identity changed.")
+                seen.add(key)
+                architecture.tools.begin(clean)
+                output = architecture.tools.latcom_receive(
+                    clean, compressed_by_key[key].to(device=architecture.engine.device, non_blocking=True)
+                )
+                probability = float(output["logits"][-1][[no_id, yes_id]].softmax(-1)[1])
+                if not 0 <= probability <= 1:
+                    raise RuntimeError("Invalid baseline probability.")
+                labels.append(label)
+                probabilities.append(probability)
+        return labels, probabilities, seen
+
+    labels, probabilities, seen = [], [], set()
+    for batch in val_loader:
+        rows = architecture.predict_batch(batch)
+        if len(rows) != len(batch):
+            raise RuntimeError("Baseline validation lost an example.")
+        for patient, row in zip(batch, rows):
+            key = sample_key(patient)
+            if row["sample_id"] != key or key in seen:
+                raise RuntimeError("Baseline validation sample identity changed.")
+            seen.add(key)
+            labels.append(patient["labels"][LABEL_KEYS[task]])
+            probabilities.append(row["predictions"][PROBABILITY_KEYS[task]])
+    return labels, probabilities, seen
+
+
 def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
     if not len(train_loader.dataset) or not len(val_loader.dataset):
         raise ValueError("Baseline training requires nonempty train and validation cohorts.")
@@ -1063,6 +1164,7 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
     save_json(root / "training_metadata.json", metadata)
     best, stale, updates, rng = -math.inf, 0, 0, random.Random(args.seed)
     rollout_cache = {}
+    val_cache = {}
     try:
         for epoch in range(1, training_epochs+1):
             sampler = getattr(train_loader, "sampler", None)
@@ -1108,25 +1210,14 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
                     wandb_run.log({"train/mean_loss": total_loss/examples, "train/updates": updates, "train/gradient_norm": float(norm)})
                 if updates >= planned:
                     break
+            optimizer.zero_grad(set_to_none=True)
             architecture.eval()
             if phase == "recursive_inner":
                 # Official inner training is a warm start, not an end task predictor.
                 score, selection = None, -total_loss / examples
             else:
-                labels, probabilities = [], []
-                seen = set()
                 with torch.no_grad():
-                    for batch in val_loader:
-                        rows = architecture.predict_batch(batch)
-                        if len(rows) != len(batch):
-                            raise RuntimeError("Baseline validation lost an example.")
-                        for patient, row in zip(batch, rows):
-                            key = sample_key(patient)
-                            if row["sample_id"] != key or key in seen:
-                                raise RuntimeError("Baseline validation sample identity changed.")
-                            seen.add(key)
-                            labels.append(patient["labels"][LABEL_KEYS[args.task]])
-                            probabilities.append(row["predictions"][PROBABILITY_KEYS[args.task]])
+                    labels, probabilities, seen = _validate_baseline(architecture, val_loader, args.task, val_cache)
                 if len(seen) != len(val_loader.dataset) or set(labels) != {0, 1}:
                     raise ValueError("Complete validation with both classes is required.")
                 score = selection = float(roc_auc_score(labels, probabilities))
@@ -1154,6 +1245,7 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
         raise
     finally:
         rollout_cache.clear()
+        val_cache.clear()
         bank.close()
 
 

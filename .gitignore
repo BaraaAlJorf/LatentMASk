@@ -19,6 +19,7 @@
 !/Scripts/rebalance.py
 !/Scripts/submit_baselines.sh
 !/Scripts/submit_ablations.sh
+!/Scripts/submit_sample_efficiency.sh
 
 !/data/
 !/data/create_mortality.py

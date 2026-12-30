@@ -22,15 +22,21 @@ QUEUE_TIME_LIMITS = {"shamout": "6-00:00:00", "regular": "3-23:59:00"}
 
 
 def experiment_priority(node):
-    """Prefer MIMIC main comparisons, then its ablations, then other cohorts."""
+    """Option C tiers: 1 main MIMIC (4B/9B/E4B), 2 Qwen9B MIMIC ablations,
+    3 main external (4B/9B/E4B), 4-5 Qwen27B scaling, 6-7 MedGemma26B scaling."""
     parts = node['label'].split('/')
-    if len(parts) < 2 or parts[0] not in {'baselines', 'ablations'}:
+    if len(parts) < 4 or parts[0] not in {'baselines', 'ablations'}:
         return None
-    if parts[1] != 'mimic':
-        return 3, 10000
-    if parts[0] == 'baselines' or 'proposal' in parts[5:]:
+    dataset, model = parts[1], parts[3]
+    if model == 'medgemma26b':
+        return (6, 9000) if dataset == 'mimic' else (7, 10000)
+    if model == 'qwen27b':
+        return (4, 5000) if dataset == 'mimic' else (5, 6000)
+    if dataset != 'mimic':
+        return 3, 2000
+    if parts[0] == 'baselines' or (len(parts) > 6 and parts[5] == 'proposal' and parts[6] == 'hop1'):
         return 1, 0
-    return 2, 1000
+    return 2, 500
 
 
 def walltime_minutes(value):
@@ -314,8 +320,10 @@ def priority_plan(state, snapshot):
     # Lower other cohorts first, so a partially completed update still favors MIMIC.
     changes.sort(key=lambda change: -change['tier'])
     return {'pending_by_tier': dict(counts), 'changes': changes, 'applied': [], 'skipped': skipped,
-            'policy': {'1': 'MIMIC vanilla and MIMIC baselines', '2': 'MIMIC ablations', '3': 'INSPIRE and eICU'},
-            'nice_by_tier': {'1': 0, '2': 1000, '3': 10000},
+            'policy': {'1': 'Main MIMIC (4B/9B/E4B)', '2': 'Qwen9B MIMIC ablations', '3': 'Main external (4B/9B/E4B)',
+                       '4': 'Qwen27B scaling (MIMIC)', '5': 'Qwen27B scaling (external)',
+                       '6': 'MedGemma26B scaling (MIMIC)', '7': 'MedGemma26B scaling (external)'},
+            'nice_by_tier': {'1': 0, '2': 500, '3': 2000, '4': 5000, '5': 6000, '6': 9000, '7': 10000},
             'strict_start_order_guaranteed': False}
 
 

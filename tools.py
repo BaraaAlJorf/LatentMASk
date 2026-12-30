@@ -2022,6 +2022,55 @@ class FrozenWeightOffload:
         finally:
             self.enabled = True
 
+    @contextmanager
+    def suspend_for_eval(self, *other_models):
+        """Stage the frozen model on GPU while moving co-resident GPU models to CPU for eval."""
+        if torch.is_grad_enabled():
+            raise RuntimeError("suspend_for_eval requires torch.no_grad().")
+        if any(self.pending.values()):
+            raise RuntimeError("Cannot suspend weight streaming during an active forward.")
+        saved_params, saved_bufs = [], []
+        seen_params, seen_bufs = set(), set()
+        for other in other_models:
+            if other is None:
+                continue
+            for param in other.parameters():
+                if param.grad is not None and param.grad.device.type == "cuda":
+                    raise RuntimeError("Clear CUDA gradients before suspend_for_eval.")
+                if id(param) not in seen_params and param.device.type == "cuda":
+                    seen_params.add(id(param))
+                    saved_params.append((param, param.device))
+            for buf in other.buffers():
+                if id(buf) not in seen_bufs and buf.device.type == "cuda":
+                    seen_bufs.add(id(buf))
+                    saved_bufs.append((buf, buf.device))
+        try:
+            for param, _ in saved_params:
+                param.data = param.data.to("cpu")
+            for buf, _ in saved_bufs:
+                buf.data = buf.data.to("cpu")
+            if torch.cuda.is_available():
+                for idx in range(torch.cuda.device_count()):
+                    torch.cuda.synchronize(idx)
+                torch.cuda.empty_cache()
+            self.enabled = False
+            self.model.to(self.device)
+            yield
+        finally:
+            self.model.to("cpu")
+            self.enabled = True
+            if torch.cuda.is_available():
+                for idx in range(torch.cuda.device_count()):
+                    torch.cuda.synchronize(idx)
+                torch.cuda.empty_cache()
+            for param, dev in saved_params:
+                param.data = param.data.to(dev)
+            for buf, dev in saved_bufs:
+                buf.data = buf.data.to(dev)
+            if torch.cuda.is_available():
+                for idx in range(torch.cuda.device_count()):
+                    torch.cuda.synchronize(idx)
+
 # Native latent communication tools
 
 QUESTIONS = {

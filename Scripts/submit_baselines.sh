@@ -24,8 +24,14 @@ AGENTI_GPU_PARTITION="${AGENTI_GPU_PARTITION:-nvidia}"
 AGENTI_GRES_TYPE="${AGENTI_GRES_TYPE:-a100}"
 AGENTI_CONSTRAINT="${AGENTI_CONSTRAINT:-80g}"
 # Queue-specific walltimes: regular must be strictly below four days.
-# Scheduling preference: MIMIC vanilla + MIMIC baselines (nice 0),
-# MIMIC ablations (nice 1000), then INSPIRE/eICU (nice 10000).
+# Scheduling preference (Option C):
+#   Tier 1 (nice 0):     Main MIMIC comparisons (qwen4b, qwen9b, medgemmaE4B)
+#   Tier 2 (nice 500):   Qwen9B MIMIC ablations & hop3 ablation
+#   Tier 3 (nice 2000):  Main external cohorts (qwen4b, qwen9b, medgemmaE4B)
+#   Tier 4 (nice 5000):  Qwen27B scaling ablation (MIMIC)
+#   Tier 5 (nice 6000):  Qwen27B scaling ablation (external)
+#   Tier 6 (nice 9000):  MedGemma26B scaling ablation (MIMIC)
+#   Tier 7 (nice 10000): MedGemma26B scaling ablation (external)
 # Slurm still controls dependencies, resource eligibility and queue policies.
 # Full-training requests above A100's 480 GiB host RAM use H100/H200 nodes.
 AGENTI_SHAMOUT_TIME="${AGENTI_SHAMOUT_TIME:-6-00:00:00}"
@@ -124,26 +130,32 @@ for TASK_ROW in "${TASKS[@]}"; do
     for MODEL_ROW in "${BACKBONES[@]}"; do
         IFS='|' read -r MODEL_KEY MODEL_ID FROZEN_GPUS FULL_GPUS FULL_MEMORY <<<"$MODEL_ROW"
         matches "$MODEL_KEY" "${MODEL_FILTER[@]}" || continue
+        IS_SCALING_MODEL=0
+        if [[ "$MODEL_KEY" == qwen27b || "$MODEL_KEY" == medgemma26b ]]; then IS_SCALING_MODEL=1; fi
         PREP_LABEL="baselines/$TASK_KEY/$MODEL_KEY/shared_targets"
         PREP_OUTPUT="$AGENTI_REPO_DIR/results/experiments/shared_baseline_targets/$TASK_KEY/$MODEL_KEY"
-        for METHOD in interlat latcom recursivemas; do
-            matches "$METHOD" "${METHOD_FILTER[@]}" || continue
-            common_arguments 42
-            # This card prepares shared training targets once per task/backbone.
-            PREP_CARD="$AGENTI_REPO_DIR/System_Cards/Baselines/LatCom.json"
-            plan_job "$PREP_LABEL" prepare "$PREP_CARD" "$FROZEN_GPUS" "$((8*FROZEN_GPUS))" "$((96*FROZEN_GPUS))" "" "$PREP_OUTPUT" \
-                "$AGENTI_PYTHON" "$AGENTI_REPO_DIR/main.py" \
-                --mode train --training_method baselines --baseline_phase prepare \
-                --system_card "$PREP_CARD" "${COMMON[@]}" --output_dir "$PREP_OUTPUT"
-            break
-        done
+        if ((IS_SCALING_MODEL == 0)); then
+            for METHOD in interlat latcom recursivemas; do
+                matches "$METHOD" "${METHOD_FILTER[@]}" || continue
+                common_arguments 42
+                # This card prepares shared training targets once per task/backbone.
+                PREP_CARD="$AGENTI_REPO_DIR/System_Cards/Baselines/LatCom.json"
+                plan_job "$PREP_LABEL" prepare "$PREP_CARD" "$FROZEN_GPUS" "$((8*FROZEN_GPUS))" "$((96*FROZEN_GPUS))" "" "$PREP_OUTPUT" \
+                    "$AGENTI_PYTHON" "$AGENTI_REPO_DIR/main.py" \
+                    --mode train --training_method baselines --baseline_phase prepare \
+                    --system_card "$PREP_CARD" "${COMMON[@]}" --output_dir "$PREP_OUTPUT"
+                break
+            done
+        fi
         for SEED in "${SEEDS[@]}"; do
             matches "$SEED" "${SEED_FILTER[@]}" || continue
-            # Table 1 (MIMIC) runs all 3 seeds; Table 2 (external critical-mm cohorts) uses seed 42.
-            if [[ "$DATASET" == critical_mm && "$SEED" != "42" ]]; then continue; fi
+            # Table 1 (MIMIC main 4B/9B/E4B) runs all 3 seeds; external cohorts and 26B/27B scaling use seed 42 only.
+            if [[ ( "$DATASET" == critical_mm || "$IS_SCALING_MODEL" == 1 ) && "$SEED" != "42" ]]; then continue; fi
             common_arguments "$SEED"
             for METHOD in "${METHODS[@]}"; do
                 matches "$METHOD" "${METHOD_FILTER[@]}" || continue
+                # Model-size scaling backbones (26B/27B) run SingleAgent baseline only (paired with proposal_hop1).
+                if ((IS_SCALING_MODEL == 1)) && [[ "$METHOD" != single_agent ]]; then continue; fi
                 # The baseline card paths are explicit here.
                 case "$METHOD" in
                     single_agent) CARD="$AGENTI_REPO_DIR/System_Cards/Baselines/SingleAgent.json"; PHASES=() ;;
@@ -234,15 +246,21 @@ def digest(value):
 
 
 def experiment_priority(node):
-    """Prefer MIMIC main comparisons, then its ablations, then other cohorts."""
+    """Option C tiers: 1 main MIMIC (4B/9B/E4B), 2 Qwen9B MIMIC ablations,
+    3 main external (4B/9B/E4B), 4-5 Qwen27B scaling, 6-7 MedGemma26B scaling."""
     parts = node['label'].split('/')
-    if len(parts) < 2 or parts[0] not in {'baselines', 'ablations'}:
+    if len(parts) < 4 or parts[0] not in {'baselines', 'ablations'}:
         return None
-    if parts[1] != 'mimic':
-        return 3, 10000
-    if parts[0] == 'baselines' or 'proposal' in parts[5:]:
+    dataset, model = parts[1], parts[3]
+    if model == 'medgemma26b':
+        return (6, 9000) if dataset == 'mimic' else (7, 10000)
+    if model == 'qwen27b':
+        return (4, 5000) if dataset == 'mimic' else (5, 6000)
+    if dataset != 'mimic':
+        return 3, 2000
+    if parts[0] == 'baselines' or (len(parts) > 6 and parts[5] == 'proposal' and parts[6] == 'hop1'):
         return 1, 0
-    return 2, 1000
+    return 2, 500
 
 
 def gpu_request(node, config):
