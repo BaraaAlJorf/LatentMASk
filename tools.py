@@ -2095,12 +2095,26 @@ class NativeEngine:
 
     def _call(self, inputs, locations, slots, cache=None, use_cache=False, need_logits=True):
         length = self.cache_length(cache)
+        if self.bridge.family == "qwen3_5":
+            # RoPE offsets belong to this cache, not the last unrelated patient.
+            if not length:
+                self.bridge.core.rope_deltas = None
+            elif hasattr(cache, "_agenti_rope_deltas"):
+                self.bridge.core.rope_deltas = cache._agenti_rope_deltas
         if length:
             inputs = dict(inputs)
             if self.bridge.family == "qwen3_5" and inputs.get("image_grid_thw") is not None:
                 inputs = cached_image_positions(self.bridge.core, inputs, length)
             current = inputs["input_ids"].shape[1]
             inputs["attention_mask"] = torch.ones((1, length + current), device=self.device, dtype=torch.long)
+            if self.bridge.family == "qwen3_5" and "position_ids" not in inputs:
+                # Some native releases infer one position per attention-mask entry.
+                # Cached calls carry a full mask but only the new token(s).
+                positions = torch.arange(length, length + current, device=self.device)[None]
+                delta = getattr(self.bridge.core, "rope_deltas", None)
+                if delta is not None:
+                    positions = positions + delta.to(positions).reshape(-1, 1)
+                inputs["position_ids"] = positions[None].expand(3, -1, -1)
             if self.bridge.family == "gemma4":
                 inputs["position_ids"] = torch.arange(length, length + current, device=self.device)[None]
         self.bridge.check_length(length + inputs["input_ids"].shape[1])
@@ -2124,6 +2138,9 @@ class NativeEngine:
             hidden, logits, returned_cache = run(*values)
         if use_cache and returned_cache is None:
             raise RuntimeError("The native model did not return its communication cache.")
+        if use_cache and self.bridge.family == "qwen3_5":
+            delta = getattr(self.bridge.core, "rope_deltas", None)
+            returned_cache._agenti_rope_deltas = None if delta is None else delta.detach().clone()
         if not torch.isfinite(hidden).all() or logits is not None and not torch.isfinite(logits).all():
             raise RuntimeError("Nonfinite native baseline features.")
         return hidden, logits, returned_cache

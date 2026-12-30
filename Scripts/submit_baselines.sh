@@ -24,6 +24,10 @@ AGENTI_GPU_PARTITION="${AGENTI_GPU_PARTITION:-nvidia}"
 AGENTI_GRES_TYPE="${AGENTI_GRES_TYPE:-a100}"
 AGENTI_CONSTRAINT="${AGENTI_CONSTRAINT:-80g}"
 # Queue-specific walltimes: regular must be strictly below four days.
+# Scheduling preference: MIMIC vanilla + MIMIC baselines (nice 0),
+# MIMIC ablations (nice 1000), then INSPIRE/eICU (nice 10000).
+# Slurm still controls dependencies, resource eligibility and queue policies.
+# Full-training requests above A100's 480 GiB host RAM use H100/H200 nodes.
 AGENTI_SHAMOUT_TIME="${AGENTI_SHAMOUT_TIME:-6-00:00:00}"
 AGENTI_REGULAR_TIME="${AGENTI_REGULAR_TIME:-3-23:59:00}"
 AGENTI_SHAMOUT_QOS="${AGENTI_SHAMOUT_QOS:-shamout}"
@@ -59,6 +63,7 @@ while (($#)); do
     case "$1" in
         --dry-run|--preflight) MODE=preview; shift ;;
         --submit|--resume) MODE=submit; shift ;;
+        --retry-failed) AGENTI_RETRY_FAILED=1; export AGENTI_RETRY_FAILED; shift ;;
         --write-plan) AGENTI_PLAN_OUT="$2"; export AGENTI_PLAN_OUT; shift 2 ;;
         --tasks|--models|--seeds|--methods|--variants|--hops)
             OPTION="$1"; shift; VALUES=()
@@ -69,7 +74,7 @@ while (($#)); do
                 --seeds) SEED_FILTER=("${VALUES[@]}") ;; --methods) METHOD_FILTER=("${VALUES[@]}") ;;
                 --variants) VARIANT_FILTER=("${VALUES[@]}") ;; --hops) HOP_FILTER=("${VALUES[@]}") ;;
             esac ;;
-        --help|-h) printf 'Usage: bash Scripts/submit_baselines.sh [--dry-run] [--tasks ...] [--models ...] [--seeds ...] [--methods ... | --variants ...] [--hops ...]\n'; exit 0 ;;
+        --help|-h) printf 'Usage: bash Scripts/submit_baselines.sh [--dry-run] [--retry-failed] [--tasks ...] [--models ...] [--seeds ...] [--methods ... | --variants ...] [--hops ...]\n'; exit 0 ;;
         *) printf 'Unknown option: %s\n' "$1" >&2; exit 1 ;;
     esac
 done
@@ -151,6 +156,9 @@ for TASK_ROW in "${TASKS[@]}"; do
                 for PHASE in "${PHASES[@]}"; do
                     GPUS="$FROZEN_GPUS"; CPUS=$((8*GPUS)); MEMORY=$((96*GPUS))
                     case "$PHASE" in interlat|latcom_stage*) GPUS="$FULL_GPUS"; CPUS=$((16*GPUS)); MEMORY="$FULL_MEMORY" ;; esac
+                    # Stage 1 retains a positive and negative receiver graph per
+                    # modality alongside CPU FP32 optimizer states.
+                    if [[ "$PHASE" == latcom_stage1 ]] && ((FULL_GPUS == 2)); then MEMORY=896; fi
                     BATCH_KEY="$CARD/$PHASE"
                     BATCH_SIZE="${BATCH_CACHE[$BATCH_KEY]:-}"
                     if [[ -z "$BATCH_SIZE" ]]; then
@@ -223,6 +231,26 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def experiment_priority(node):
+    """Prefer MIMIC main comparisons, then its ablations, then other cohorts."""
+    parts = node['label'].split('/')
+    if len(parts) < 2 or parts[0] not in {'baselines', 'ablations'}:
+        return None
+    if parts[1] != 'mimic':
+        return 3, 10000
+    if parts[0] == 'baselines' or 'proposal' in parts[5:]:
+        return 1, 0
+    return 2, 1000
+
+
+def gpu_request(node, config):
+    # The supplied cluster inventory has 480 GiB on A100 nodes. High-memory
+    # H100/H200 nodes can satisfy the unchanged 640 GiB full-training request.
+    if node['host_memory_gb'] > 480:
+        return 'gpu:' + str(node['gpus']), 'h100|h200'
+    return 'gpu:' + config['gres_type'] + ':' + str(node['gpus']), config['constraint']
+
+
 def save(path, value):
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(value, indent=2) + '\n')
@@ -267,8 +295,11 @@ def read_plan(path, root):
                 'phase_output': command[command.index('--output_dir')+1],
                 'depends_on': [digest(parent)[:20] for parent in parents.split('|') if parent]}
         node['definition_sha'] = digest(node)
+        # Scheduler preference is mutable metadata, not a new experiment identity.
+        node['priority_tier'], node['nice'] = experiment_priority(node)
         nodes.append(node)
-    return nodes
+    # Parents have the same tier as their children; stable sorting retains each DAG.
+    return sorted(nodes, key=lambda node: node['priority_tier'])
 
 
 def config_from_environment():
@@ -324,6 +355,62 @@ def old_parent_statuses(nodes, saved):
     return statuses
 
 
+def retry_failed(nodes, state, directory):
+    """Retry only accounted terminal attempts; preserve partial outputs and logs."""
+    selected = {node['name'] for node in nodes}
+    saved = {name: node for name, node in state['nodes'].items() if name in selected and node.get('job_id')}
+    statuses = {}
+    jobs = [node['job_id'] for node in saved.values()]
+    for start in range(0, len(jobs), 100):
+        result = invoke(['sacct', '--noheader', '--parsable2', '--jobs', ','.join(jobs[start:start+100]),
+                         '--format=JobIDRaw,State%40,ExitCode'])
+        if result.returncode:
+            raise RuntimeError('Cannot verify failed attempts: ' + result.stderr.strip())
+        for line in result.stdout.splitlines():
+            fields = line.split('|')
+            if len(fields) >= 3:
+                statuses[fields[0]] = (fields[1].split()[0].rstrip('+'), fields[2])
+    failed_states = {'FAILED', 'CANCELLED', 'TIMEOUT', 'OUT_OF_MEMORY', 'NODE_FAIL', 'BOOT_FAIL', 'PREEMPTED'}
+    retrying = {name for name, node in saved.items() if statuses.get(node['job_id'], ('', ''))[0] in failed_states}
+    # Never leave a live child pointing at a replaced parent job ID.
+    for node in state['nodes'].values():
+        if set(node['depends_on']) & retrying and node.get('job_id') and node['name'] not in retrying:
+            status = statuses.get(node['job_id'])
+            if not status or status[0] != 'COMPLETED':
+                raise RuntimeError('A child is still live or outside this retry selection: ' + node['label'] + '. Retry the complete baseline suite after its failed dependencies are cancelled.')
+    # Persist recoverable intent before renaming any failed output.
+    for name in retrying:
+        node = saved[name]
+        node['retry_intent'] = {'job_id': node['job_id'], 'slurm_state': statuses[node['job_id']][0],
+                                'exit_code': statuses[node['job_id']][1]}
+    save(directory / 'state.json', state)
+    for name, node in saved.items():
+        intent = node.get('retry_intent')
+        if not intent:
+            continue
+        job = intent['job_id']
+        preserved = []
+        for value in (node['phase_output'], node.get('stdout'), node.get('stderr')):
+            if not value:
+                continue
+            path = Path(value)
+            destination = path.with_name(path.name + '.failed-job-' + job)
+            if path.exists():
+                if destination.exists():
+                    raise FileExistsError('Both failed output and its preserved copy exist: ' + str(path))
+                path.rename(destination)
+            if destination.exists():
+                preserved.append(str(destination))
+        attempt = {**intent, 'preserved_paths': preserved}
+        node.setdefault('attempts', []).append(attempt)
+        node.pop('retry_intent')
+        node.pop('job_id')
+        node.update(state='RETRY_READY')
+        state['events'].append({'type': 'retry_failed_attempt', 'label': node['label'], **attempt})
+        save(directory / 'state.json', state)
+    return len(retrying)
+
+
 def submit(nodes, config, directory):
     directory.mkdir(parents=True, exist_ok=True)
     state_path = directory / 'state.json'
@@ -353,6 +440,8 @@ def submit(nodes, config, directory):
             output = Path(node['phase_output'])
             if output.exists() and any(output.iterdir()):
                 raise FileExistsError('Existing output has no matching submission record: ' + str(output))
+    if os.environ.get('AGENTI_RETRY_FAILED') == '1':
+        retry_failed(nodes, state, directory)
     observed = old_parent_statuses(nodes, state['nodes'])
     queued = Counter()
     for node in state['nodes'].values():
@@ -385,18 +474,22 @@ def submit(nodes, config, directory):
         stdout, stderr = script.with_suffix('.out'), script.with_suffix('.err')
         argv = ['sbatch', '--parsable', '--kill-on-invalid-dep=yes', '--no-requeue', '--nodes=1', '--ntasks=1',
                 '--account=' + config['account'], '--partition=' + config['gpu_partition'],
-                '--gres=gpu:' + config['gres_type'] + ':' + str(node['gpus']),
+                '--gres=' + gpu_request(node, config)[0],
                 '--cpus-per-task=' + str(node['cpus']), '--mem=' + str(node['host_memory_gb']) + 'G',
                 '--time=' + config['pools'][pool]['time_limit'], '--job-name=ag_' + node['name'], '--chdir=' + node['cwd'],
+                '--nice=' + str(node['nice']),
                 '--output=' + str(stdout), '--error=' + str(stderr)]
-        if config['constraint']:
-            argv.append('--constraint=' + config['constraint'])
+        if gpu_request(node, config)[1]:
+            argv.append('--constraint=' + gpu_request(node, config)[1])
         if config['pools'][pool]['qos']:
             argv.append('--qos=' + config['pools'][pool]['qos'])
         if dependencies:
             argv.append('--dependency=afterok:' + ':'.join(dict.fromkeys(dependencies)))
         argv.append(str(script))
         node.update(pool=pool, time_limit=config['pools'][pool]['time_limit'], state='SUBMISSION_INTENT', stdout=str(stdout), stderr=str(stderr))
+        node['requested_gres'], node['requested_constraint'] = gpu_request(node, config)
+        if old and old.get('attempts'):
+            node['attempts'] = old['attempts']
         state['nodes'][node['name']] = node
         save(state_path, state)
         try:
@@ -438,6 +531,7 @@ def main(argv=None):
                       'selection_steps_in_test_jobs': sum(node['select_before_test'] for node in nodes),
                       'pool_gpu_limits': {name: value['gpu_limit'] for name, value in config['pools'].items()},
                       'pool_time_limits': {name: value['time_limit'] for name, value in config['pools'].items()},
+                      'priority_tiers': dict(Counter(str(node['priority_tier']) for node in nodes)),
                       'limits_enforced_by': 'Slurm', 'controller_jobs': 0,
                       'card_paths': sorted({node['card'] for node in nodes}), 'blockers': [], 'submitted': False}, indent=2), flush=True)
     if mode == 'submit':

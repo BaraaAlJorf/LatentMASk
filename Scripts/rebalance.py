@@ -2,6 +2,7 @@
 """Review and rebalance pending experiments between Shamout and regular QoS."""
 from __future__ import annotations
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
@@ -18,6 +19,18 @@ REBALANCE_MIN_GAIN_SECONDS = 300
 SUCCESS = {"COMPLETED"}
 FAILED = {"FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED", "SPECIAL_EXIT", "BLOCKED"}
 QUEUE_TIME_LIMITS = {"shamout": "6-00:00:00", "regular": "3-23:59:00"}
+
+
+def experiment_priority(node):
+    """Prefer MIMIC main comparisons, then its ablations, then other cohorts."""
+    parts = node['label'].split('/')
+    if len(parts) < 2 or parts[0] not in {'baselines', 'ablations'}:
+        return None
+    if parts[1] != 'mimic':
+        return 3, 10000
+    if parts[0] == 'baselines' or 'proposal' in parts[5:]:
+        return 1, 0
+    return 2, 1000
 
 
 def walltime_minutes(value):
@@ -117,12 +130,16 @@ def gpu_job_arguments(node, pool, config, script):
     stdout, stderr = script.with_suffix(".out"), script.with_suffix(".err")
     argv = ["sbatch", "--parsable", "--kill-on-invalid-dep=yes", "--no-requeue", "--nodes=1", "--ntasks=1",
             "--account=" + config["account"], "--partition=" + config["gpu_partition"],
-            "--gres=gpu:" + config["gres_type"] + ":" + str(node["gpus"]),
+            "--gres=" + node.get('requested_gres', 'gpu:' + config['gres_type'] + ':' + str(node['gpus'])),
             "--cpus-per-task=" + str(node.get("cpus", 8 * node["gpus"])), "--mem=" + str(node.get("host_memory_gb", 96 * node["gpus"])) + "G",
             "--time=" + destination_time_limit(node, pool, config), "--job-name=ag_" + node["name"],
             "--chdir=" + node["cwd"], "--output=" + str(stdout), "--error=" + str(stderr)]
-    if config.get("constraint"):
-        argv.append("--constraint=" + config["constraint"])
+    priority = experiment_priority(node)
+    if priority:
+        argv.append('--nice=' + str(priority[1]))
+    constraint = node.get('requested_constraint', config.get('constraint'))
+    if constraint:
+        argv.append('--constraint=' + constraint)
     if config["pools"][pool]["qos"]:
         argv.append("--qos=" + config["pools"][pool]["qos"])
     argv.append(str(script))
@@ -143,19 +160,20 @@ def live_queue(config):
         raise RuntimeError("USER is unset; cannot inspect owned queue jobs.")
     result = execute(["squeue", "--noheader", "--user", user, "--partition", config["gpu_partition"],
                       "--array", "--states=PENDING,RUNNING,SUSPENDED,COMPLETING,CONFIGURING",
-                      "--format=%i|%q|%T|%S|%R|%b|%j|%l"])
+                      "--format=%i|%q|%T|%S|%R|%b|%j|%l|%y"])
     if result.returncode:
         raise RuntimeError("Cannot read queues: " + result.stderr.strip())
     jobs = {}
     for line in result.stdout.splitlines():
         parts = line.strip().split("|")
-        if len(parts) not in {7, 8}:
+        if len(parts) not in {7, 8, 9}:
             raise RuntimeError("Unrecognized queue row: " + line)
         job, qos, status, start, reason, gres, name = parts[:7]
         reason = reason.strip("()")
         jobs[job] = {"job_id": job, "qos": qos, "state": normalize_state(status), "start": start,
                      "reason": reason, "gpus": gpu_units(gres), "name": name,
-                     "time_limit": parts[7] if len(parts) == 8 else None,
+                     "time_limit": parts[7] if len(parts) >= 8 else None,
+                     "nice": int(parts[8]) if len(parts) == 9 else None,
                      "pool": "shamout" if qos == config["pools"]["shamout"]["qos"] else "regular"}
     return jobs
 
@@ -237,12 +255,13 @@ def balance_plan(state, snapshot, estimates, minimum_gain, observed_at=None):
             skipped.append({"job_id": job["job_id"], "reason": "No sufficiently earlier destination estimate."})
             continue
         candidates.append({"node": node["name"], "job_id": job["job_id"], "label": node["label"],
+                           'priority_tier': (experiment_priority(node) or (3, 10000))[0],
                            "from": job["pool"], "to": destination, "gpus": node["gpus"],
                            "kind": 'walltime_fix' if repair else 'queue_move',
                            "time_limit_before": before_time, "time_limit_after": after_time,
                            "time_limit_reduced": walltime_minutes(after_time) < walltime_minutes(before_time),
                            "current_estimated_start": job["start"], "destination_estimated_start": estimate.get("start"), **benefit})
-    candidates.sort(key=lambda m: (m['kind'] != 'walltime_fix', -(m["seconds_saved"] if m["seconds_saved"] is not None else 0),
+    candidates.sort(key=lambda m: (m['kind'] != 'walltime_fix', m['priority_tier'], -(m["seconds_saved"] if m["seconds_saved"] is not None else 0),
                                    m["to"] != "shamout", -m["gpus"], m["job_id"]))
     moves = []
     for move in candidates:
@@ -273,6 +292,75 @@ def check_owned_pending(node, details):
             or details.get("UserId", "").split("(", 1)[0] != os.environ.get("USER")):
         raise RuntimeError("Live job ownership or identity differs from the saved experiment.")
     return details.get("JobState") == "PENDING"
+
+
+def priority_plan(state, snapshot):
+    """Classify only this ledger's owned pending experiments, including dependencies."""
+    changes, counts, skipped = [], Counter(), []
+    for node in state['nodes'].values():
+        job = snapshot.get(node.get('job_id'))
+        priority = experiment_priority(node)
+        if not job or job['state'] != 'PENDING' or not priority:
+            continue
+        if job['name'] != 'ag_' + node['name'] or job['gpus'] != node['gpus']:
+            skipped.append({'job_id': job['job_id'], 'reason': 'Live identity or GPU request differs.'})
+            continue
+        tier, nice = priority
+        counts[str(tier)] += 1
+        if job.get('nice') == nice:
+            continue
+        changes.append({'node': node['name'], 'job_id': job['job_id'], 'label': node['label'],
+                        'tier': tier, 'nice_before': job.get('nice'), 'nice_after': nice})
+    # Lower other cohorts first, so a partially completed update still favors MIMIC.
+    changes.sort(key=lambda change: -change['tier'])
+    return {'pending_by_tier': dict(counts), 'changes': changes, 'applied': [], 'skipped': skipped,
+            'policy': {'1': 'MIMIC vanilla and MIMIC baselines', '2': 'MIMIC ablations', '3': 'INSPIRE and eICU'},
+            'nice_by_tier': {'1': 0, '2': 1000, '3': 10000},
+            'strict_start_order_guaranteed': False}
+
+
+def apply_priorities(state, directory, report):
+    """Batch absolute Nice updates, verifying current-user identity before each RPC."""
+    groups = {}
+    for change in report['changes']:
+        groups.setdefault(change['nice_after'], []).append(change)
+    for nice, group in groups.items():
+        for start in range(0, len(group), 50):
+            snapshot = live_queue(state['config'])
+            batch = []
+            for change in group[start:start+50]:
+                node = state['nodes'][change['node']]
+                job = snapshot.get(node['job_id'])
+                if (job and job['state'] == 'PENDING' and job['name'] == 'ag_' + node['name']
+                        and job['gpus'] == node['gpus'] and job.get('nice') != nice):
+                    batch.append(change)
+            if not batch:
+                continue
+            state['events'].append({'time': now(), 'type': 'priority_update_intent',
+                                    'job_ids': [change['job_id'] for change in batch], 'nice': nice})
+            atomic_json(directory / 'state.json', state)
+            result = execute(['scontrol', 'update', 'JobId=' + ','.join(change['job_id'] for change in batch),
+                              'Nice=' + str(nice)])
+            verified = live_queue(state['config'])
+            unverified = []
+            for change in batch:
+                node = state['nodes'][change['node']]
+                job = verified.get(node['job_id'])
+                if not job:
+                    # A finished/purged job has no pending priority left to repair.
+                    continue
+                if job['name'] != 'ag_' + node['name'] or job.get('nice') != nice:
+                    unverified.append(node['job_id'])
+                    continue
+                node.update(priority_tier=change['tier'], nice=nice)
+                record = {'time': now(), 'type': 'priority_update', **change}
+                state['events'].append(record)
+                report['applied'].append(record)
+            atomic_json(directory / 'state.json', state)
+            if result.returncode:
+                raise RuntimeError('Slurm rejected a priority update: ' + result.stderr.strip())
+            if unverified:
+                raise RuntimeError('Slurm did not retain the requested Nice value for: ' + ','.join(unverified))
 
 
 def reconcile_queue_moves(state):
@@ -315,7 +403,7 @@ def reconcile_queue_moves(state):
         node.pop("queue_move_intent")
 
 
-def rebalance(directory, apply=False, minimum_gain=REBALANCE_MIN_GAIN_SECONDS):
+def rebalance(directory, apply=False, minimum_gain=REBALANCE_MIN_GAIN_SECONDS, priorities_only=False):
     directory = Path(directory).resolve()
     if not (directory / "state.json").is_file():
         raise FileNotFoundError("No saved experiments found. Submit either shell script first.")
@@ -325,6 +413,11 @@ def rebalance(directory, apply=False, minimum_gain=REBALANCE_MIN_GAIN_SECONDS):
             reconcile_queue_moves(state)
             atomic_json(directory / "state.json", state)
         snapshot = live_queue(state["config"])
+        priorities = priority_plan(state, snapshot)
+        if apply:
+            apply_priorities(state, directory, priorities)
+        if priorities_only:
+            return {'preview': not apply, 'priorities': priorities, 'moves': [], 'applied': [], 'running_jobs_moved': 0}
         estimates, cache = {}, {}
         for node in state["nodes"].values():
             job = snapshot.get(node.get("job_id"))
@@ -332,12 +425,12 @@ def rebalance(directory, apply=False, minimum_gain=REBALANCE_MIN_GAIN_SECONDS):
                 continue
             target = destination_pool(node, job, state['config'])
             probe = {**node, 'pool': job['pool'], 'time_limit': current_time_limit(node, state['config'], job)}
-            profile = (target, node["gpus"], node.get("cpus"), node.get("host_memory_gb"), destination_time_limit(probe, target, state['config']))
+            profile = (target, node["gpus"], node.get("cpus"), node.get("host_memory_gb"), destination_time_limit(probe, target, state['config']), experiment_priority(node))
             if profile not in cache:
                 cache[profile] = estimate_queue_start(probe, target, state["config"], directory)
             estimates[node["name"], target] = cache[profile]
         report = balance_plan(state, snapshot, estimates, minimum_gain)
-        report.update(applied=[], preview=not apply, estimate_profiles=[{"pool": key[0], "gpus": key[1], 'time_limit': key[4], **value} for key, value in cache.items()])
+        report.update(applied=[], preview=not apply, priorities=priorities, estimate_profiles=[{"pool": key[0], "gpus": key[1], 'time_limit': key[4], **value} for key, value in cache.items()])
         if apply:
             for proposal in report["moves"]:
                 # Refresh estimates and capacities for each action, not just the preview.
@@ -392,12 +485,21 @@ def rebalance(directory, apply=False, minimum_gain=REBALANCE_MIN_GAIN_SECONDS):
 def rebalance_main(argv=None):
     parser = argparse.ArgumentParser(description="Compare pending jobs across Shamout and regular; preserve running jobs and job IDs.")
     parser.add_argument("--state-dir", type=Path, default=ROOT / "results/experiment_submissions")
-    parser.add_argument("--apply", action="store_true", help="Apply verified pending-job QoS changes; default is preview only.")
+    parser.add_argument("--apply", action="store_true", help="Apply pending-job priorities and verified QoS changes; default is preview only.")
+    parser.add_argument('--priorities-only', action='store_true', help='Apply or preview the three priority tiers without moving queues or changing walltimes.')
+    parser.add_argument('--details', action='store_true', help='Print every planned change instead of a short sample.')
     parser.add_argument("--minimum-gain-minutes", type=float, default=REBALANCE_MIN_GAIN_SECONDS / 60)
     args = parser.parse_args(argv)
     if not 0 <= args.minimum_gain_minutes < 100000:
         parser.error("Minimum gain must be a finite nonnegative number of minutes.")
-    print(json.dumps(rebalance(args.state_dir, args.apply, args.minimum_gain_minutes * 60), indent=2), flush=True)
+    report = rebalance(args.state_dir, args.apply, args.minimum_gain_minutes * 60, args.priorities_only)
+    if not args.details:
+        for section in (report, report.get('priorities', {})):
+            for key in ('changes', 'applied', 'skipped'):
+                if key in section:
+                    section[key + '_count'] = len(section[key])
+                    section[key] = section[key][:10]
+    print(json.dumps(report, indent=2), flush=True)
     return 0
 
 
