@@ -38,6 +38,19 @@ TASKS = {
     "aki": "Has this patient developed acute kidney injury within the past 6 hours, or will they develop it within the next 6 hours?",
     "sepsis": "Has this patient developed sepsis within the past 6 hours, or will they develop it within the next 6 hours?",
 }
+STAY_LEVEL_TASKS = {
+    "aki": "Will this patient develop acute kidney injury during the remainder of this ICU stay?",
+    "sepsis": "Will this patient develop sepsis during the remainder of this ICU stay?",
+}
+
+
+def task_question(task, args=None, patient=None):
+    stay_level = bool(getattr(args, "stay_level_landmark", None)) or (
+        isinstance(patient, dict) and bool((patient.get("input_window") or {}).get("end_inclusive"))
+    )
+    if stay_level and task in STAY_LEVEL_TASKS:
+        return STAY_LEVEL_TASKS[task]
+    return TASKS[task]
 MODALITY_NAMES = {"ehr": "Electronic health records", "cxr": "Chest X-ray", "rr": "Radiology reports", "ps": "Patient summary", "dx": "Diagnoses"}
 
 
@@ -264,7 +277,7 @@ class Toolbox:
         menu = {k: {field: v[field] for field in ("description", "arguments", "target_required")}
                 for k, v in self.available_actions(state, agent_id).items()}
         images, clinical = self.clinical_context(state, agent_id)
-        parts = ["Task: " + TASKS[self.args.task], "Your agent ID: " + agent_id,
+        parts = ["Task: " + task_question(self.args.task, self.args, state["patient"]), "Your agent ID: " + agent_id,
             "Available tools:\n" + json.dumps(menu, indent=2),
             "Your data access:\n" + json.dumps(self.agents[agent_id]["data_access"]),
             "System information:\n" + json.dumps(self.system_view(state, agent_id), indent=2),
@@ -423,7 +436,7 @@ class Toolbox:
         mapping = {id(s): a for s, a in zip(states, actions)}
         def prompt(state):
             action = mapping[id(state)]
-            instruction = "Task: " + TASKS[self.args.task] + "\nMake a concise assessment in 2 to 4 sentences.\nAssessment:"
+            instruction = "Task: " + task_question(self.args.task, self.args, state["patient"]) + "\nMake a concise assessment in 2 to 4 sentences.\nAssessment:"
             if action["tool"] == "predict" and self.args.task == "mortality":
                 instruction = "Analyze the patient's condition step by step. Consider vitals, labs, and history. Identify key risk factors for imminent mortality. Keep the reasoning within 2-4 sentences.\nReasoning:"
             elif action["tool"] == "answer":
@@ -449,9 +462,10 @@ class Toolbox:
             def prompt(state):
                 action, assessment = lookup[id(state)]
                 target = action["target"]
-                task = "Task: " + TASKS[self.args.task] + "\n"
+                question_text = task_question(self.args.task, self.args, state["patient"])
+                task = "Task: " + question_text + "\n"
                 if tool == "predict":
-                    question = TASKS[self.args.task]
+                    question = question_text
                     if assessment:
                         question = "Based on the analysis above, " + question[0].lower() + question[1:]
                     return self.clinical_prompt(state, agent_id, question + " Answer only using one word - Yes or No\nAnswer: ",
@@ -833,7 +847,7 @@ class VectorArchitecture:
 
     def _prompt(self, patient, agent, round_index, messages, row):
         """Use raw evidence initially, then only peer and private self states."""
-        name, question = agent["id"], TASKS[self.args.task]
+        name, question = agent["id"], task_question(self.args.task, self.args, patient)
         parts = [f"Task: {question}\nYour agent ID: {name}\n"]
         if self.args.task in {"aki", "sepsis"}:
             if "prediction_hour" not in patient:
@@ -1109,7 +1123,7 @@ class ModelWithInsertedHiddenState(nn.Module):
         if w_dtype is None:
             w_dtype = dtyp
 
-        with torch.cuda.amp.autocast(enabled=False):
+        with torch.amp.autocast("cuda", enabled=False):
             q = normed.to(dtype=w_dtype).contiguous()
             k = normed.to(dtype=w_dtype).contiguous()
             v = normed.to(dtype=w_dtype).contiguous()
@@ -1648,8 +1662,8 @@ class ModelWithInsertedHiddenState(nn.Module):
             if not joint.any():
                 continue
 
-            n_logits = n_slice[joint]
-            p_logits = p_slice[joint]
+            n_logits = n_slice[joint].float()
+            p_logits = p_slice[joint].float()
 
             kl = F.kl_div(F.log_softmax(n_logits, dim=-1),
                           F.softmax(p_logits, dim=-1).clamp_min(EPS),
@@ -1674,9 +1688,11 @@ class ModelWithInsertedHiddenState(nn.Module):
             margin=0.69,
     ):
         def js(p, q):
-            m = 0.5 * (p + q)
-            return 0.5 * F.kl_div(p.log(), m, reduction='batchmean') + \
-                0.5 * F.kl_div(q.log(), m, reduction='batchmean')
+            # True bounded symmetric JS divergence: 0.5 * KL(p || m) + 0.5 * KL(q || m).
+            # F.kl_div(log_target_dist, source_dist) avoids the exploding -m/p gradient of KL(m || p).
+            m = (0.5 * (p + q)).clamp_min(EPS)
+            return 0.5 * F.kl_div(m.log(), p, reduction='batchmean') + \
+                0.5 * F.kl_div(m.log(), q, reduction='batchmean')
 
         losses = []
         B = normal_logits.size(0)
@@ -1698,8 +1714,8 @@ class ModelWithInsertedHiddenState(nn.Module):
             if not joint.any():
                 continue
 
-            n_probs = F.softmax(n_slice[joint], dim=-1).clamp_min(EPS)
-            r_probs = F.softmax(r_slice[joint], dim=-1).clamp_min(EPS)
+            n_probs = F.softmax(n_slice[joint].float(), dim=-1).clamp_min(EPS)
+            r_probs = F.softmax(r_slice[joint].float(), dim=-1).clamp_min(EPS)
 
             loss = torch.clamp(margin - js(n_probs, r_probs), min=0.0)
             losses.append(loss)
@@ -2049,7 +2065,7 @@ def cached_image_positions(core, inputs, previous_length):
 
 def messages(patient, task, access, *, agent="predictor", incoming=None, instruction=ANSWER, outcome=None, incoming_first=False):
     """Only permitted views enter the chat; labels enter only explicit training teachers."""
-    text = ["Task: " + QUESTIONS[task], "Modality expert: " + agent]
+    text = ["Task: " + task_question(task, patient=patient), "Modality expert: " + agent]
     if patient.get("prediction_hour") is not None:
         text.append("Prediction hour: " + str(patient["prediction_hour"]))
     elif task in {"aki", "sepsis"}:
@@ -2206,30 +2222,127 @@ class NativeEngine:
         self.usage["latent_positions"] += int(latent is not None)
         return {"last": hidden[0, -1:].to(self.device), "logits": logits, "cache": returned_cache}
 
+    def _call_batch(self, inputs, locations, slots_batch, cache=None, use_cache=False, need_logits=True):
+        """Batched cached forward for inference rollouts without cross-agent cache handoff."""
+        length = self.cache_length(cache)
+        batch_size = inputs["input_ids"].shape[0]
+        if self.bridge.family == "qwen3_5":
+            if not length:
+                self.bridge.core.rope_deltas = None
+            elif hasattr(cache, "_agenti_rope_deltas"):
+                self.bridge.core.rope_deltas = cache._agenti_rope_deltas
+        if length:
+            inputs = dict(inputs)
+            current = inputs["input_ids"].shape[1]
+            prev_mask = getattr(cache, "_agenti_attention_mask", None)
+            if prev_mask is not None and prev_mask.shape[0] == batch_size:
+                inputs["attention_mask"] = torch.cat(
+                    [prev_mask, torch.ones((batch_size, current), device=self.device, dtype=prev_mask.dtype)], dim=1
+                )
+            else:
+                inputs["attention_mask"] = torch.ones((batch_size, length + current), device=self.device, dtype=torch.long)
+            if self.bridge.family == "qwen3_5" and "position_ids" not in inputs:
+                positions = torch.arange(length, length + current, device=self.device)[None].expand(batch_size, -1)
+                delta = getattr(self.bridge.core, "rope_deltas", None)
+                if delta is not None:
+                    positions = positions + delta.to(positions).reshape(batch_size, 1)
+                inputs["position_ids"] = positions[None].expand(3, -1, -1)
+            if self.bridge.family == "gemma4":
+                next_pos = getattr(cache, "_agenti_next_pos", None)
+                if next_pos is not None and next_pos.shape[0] == batch_size:
+                    inputs["position_ids"] = next_pos + torch.arange(current, device=self.device)[None]
+                else:
+                    inputs["position_ids"] = torch.arange(length, length + current, device=self.device)[None].expand(batch_size, -1)
+        self.bridge.check_length(length + inputs["input_ids"].shape[1])
+        offloader = getattr(self.model, "_frozen_weight_offloader", None)
+        if offloader is not None:
+            with offloader.saved_tensors():
+                value = self.bridge._run(inputs, locations, slots_batch, return_features=True,
+                                         use_cache=use_cache, past_key_values=cache, skip_head=not need_logits)
+        else:
+            value = self.bridge._run(inputs, locations, slots_batch, return_features=True,
+                                     use_cache=use_cache, past_key_values=cache, skip_head=not need_logits)
+        hidden, logits, returned_cache = value["hidden"], value["answer_logits"], value["cache"]
+        if use_cache and returned_cache is None:
+            raise RuntimeError("The native model did not return its communication cache.")
+        if use_cache:
+            returned_cache._agenti_attention_mask = inputs["attention_mask"].detach()
+            if not length:
+                returned_cache._agenti_next_pos = inputs["attention_mask"].sum(dim=1, keepdim=True).to(dtype=torch.long)
+            else:
+                prev_pos = getattr(cache, "_agenti_next_pos", None)
+                returned_cache._agenti_next_pos = (
+                    prev_pos + inputs["input_ids"].shape[1]
+                    if prev_pos is not None
+                    else torch.full((batch_size, 1), length + inputs["input_ids"].shape[1], device=self.device, dtype=torch.long)
+                )
+            if self.bridge.family == "qwen3_5":
+                delta = getattr(self.bridge.core, "rope_deltas", None)
+                returned_cache._agenti_rope_deltas = None if delta is None else delta.detach().clone()
+        if not torch.isfinite(hidden).all() or logits is not None and not torch.isfinite(logits).all():
+            raise RuntimeError("Nonfinite native baseline features.")
+        return hidden, logits, returned_cache
+
+    def features_batch(self, conversations, slots_batch=None, use_cache=False, need_logits=True):
+        slots_batch = slots_batch or [{} for _ in conversations]
+        inputs, images = self.bridge.prepare(conversations, check_length=False)
+        inputs, locations = self.bridge._prepare_slots(inputs, slots_batch)
+        hidden, logits, returned_cache = self._call_batch(inputs, locations, slots_batch, None, use_cache, need_logits)
+        self.usage["input_positions"] += int(inputs["attention_mask"].sum())
+        self.usage["latent_positions"] += sum(len(value) for row in slots_batch for value in row.values())
+        self.usage["input_images"] += sum(images)
+        return {"logits": logits, "last": hidden[:, -1:, :].to(self.device), "cache": returned_cache}
+
+    def step_batch(self, cache, latents, need_logits=False):
+        batch_size = latents.shape[0]
+        ids = torch.full((batch_size, 1), self.bridge.placeholder, device=self.device, dtype=torch.long)
+        inputs = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+        if self.bridge.family == "gemma4":
+            inputs["position_ids"] = torch.zeros_like(ids)
+        slots_batch = [{"latent": latents[i:i+1]} for i in range(batch_size)]
+        locations = [{"latent": [0]} for _ in range(batch_size)]
+        hidden, logits, returned_cache = self._call_batch(inputs, locations, slots_batch, cache, True, need_logits)
+        self.usage["input_positions"] += batch_size
+        self.usage["latent_positions"] += batch_size
+        return {"last": hidden[:, -1:, :].to(self.device), "logits": logits, "cache": returned_cache}
+
     def generate(self, conversation, slots=None, *, stop_at_answer=False, max_tokens=None):
-        """Greedy native rollout; no hidden context truncation or answer fallback."""
+        """Greedy native rollout; appends \\nAnswer: on cache if stop_at_answer reaches EOS/cap early."""
         maximum = self.args.max_new_tokens if max_tokens is None else max_tokens
         outputs = self.features(conversation, slots, use_cache=True)
         tokens, states = [], []
         eos = self.model.generation_config.eos_token_id
         eos = set(eos if isinstance(eos, (list, tuple)) else [eos]) - {None}
         special = set(self.tokenizer.all_special_ids)
+        hit_eos = False
         for _ in range(maximum):
             token = int(outputs["logits"].argmax(-1).item())
+            if token in eos:
+                hit_eos = True
+                break
             tokens.append(token); states.append(outputs["last"])
             self.usage["generated_positions"] += 1
             self.usage["generated_text_tokens"] += int(token not in special)
             outputs = self.step(outputs["cache"], token=token)
-            text = self.tokenizer.decode(tokens, skip_special_tokens=True)
-            if stop_at_answer and re.search(r"\bAnswer:\s*$", text):
-                return {**outputs, "ids": tokens, "text": text, "trajectory": torch.cat(states)}
-            if token in eos:
-                if stop_at_answer:
-                    raise RuntimeError("LatCom stopped before the required Answer: boundary.")
-                return {**outputs, "ids": tokens, "text": text, "trajectory": torch.cat(states)}
+            if stop_at_answer:
+                tail = self.tokenizer.decode(tokens[-12:], skip_special_tokens=True)
+                if re.search(r"(?:\*\*)?\bAnswer:(?:\*\*)?\s*$", tail):
+                    text = self.tokenizer.decode(tokens, skip_special_tokens=True)
+                    return {**outputs, "ids": tokens, "text": text, "trajectory": torch.cat(states)}
+        text = self.tokenizer.decode(tokens, skip_special_tokens=True)
         if stop_at_answer:
-            raise RuntimeError("LatCom reached its declared generation cap before Answer:; no prediction was fabricated.")
-        return {**outputs, "ids": tokens, "text": text, "trajectory": torch.cat(states), "hit_generation_cap": True}
+            # Reasoning finished without emitting an explicit Answer: suffix; append the boundary
+            # onto the same KV cache so the Yes/No logits are still scored after the reasoning.
+            boundary_ids = self.tokenizer.encode("\nAnswer:", add_special_tokens=False)
+            for tid in boundary_ids:
+                tokens.append(int(tid))
+                states.append(outputs["last"])
+                outputs = self.step(outputs["cache"], token=int(tid))
+            text = self.tokenizer.decode(tokens, skip_special_tokens=True)
+            return {**outputs, "ids": tokens, "text": text, "trajectory": torch.cat(states),
+                    "answer_boundary_appended": True, "hit_generation_cap": not hit_eos}
+        traj = torch.cat(states) if states else outputs["last"][:0]
+        return {**outputs, "ids": tokens, "text": text, "trajectory": traj, "hit_generation_cap": not hit_eos}
 
 
 class FixedAlignment:
@@ -2602,14 +2715,58 @@ class BaselineArchitecture:
                                           {"[[FINAL]]": final_hidden})
         return output["logits"][-1], list(self.tools.events)
 
+    def _predict_recursivemas_batch(self, clean_batch):
+        """Batched RecursiveMAS inference at inference_batch_size (3x faster than bs=1)."""
+        batch_size = len(clean_batch)
+        dtype = self.engine.bridge.dtype
+        steps = self.config["latent_steps"]
+        traces = [[] for _ in clean_batch]
+        incoming = None
+        for _ in range(self.config["recursive_rounds"]):
+            for agent in self.agents:
+                marker = "[[RECURSIVE]]" if incoming is not None else None
+                chats = [messages(p, self.args.task, agent["data_access"], agent=agent["id"], incoming=marker, instruction=PLAN)
+                         for p in clean_batch]
+                slots = [{marker: incoming[i]} for i in range(batch_size)] if marker else [{} for _ in clean_batch]
+                output = self.engine.features_batch(chats, slots, use_cache=True, need_logits=False)
+                inner = self.blocks["inner"][agent["id"]]
+                outer = self.blocks["outer"][agent["id"]]
+                states = []
+                for _ in range(steps):
+                    latent = inner(output["last"].squeeze(1).to(dtype=dtype))
+                    states.append(latent)
+                    output = self.engine.step_batch(output["cache"], latent, need_logits=False)
+                hidden = torch.stack(states, dim=1)  # [B, steps, width]
+                incoming = outer(hidden.to(dtype=dtype))
+                for i, p in enumerate(clean_batch):
+                    sid = sample_key(p)
+                    traces[i].append({"tool": "recursive_inner", "agent_id": agent["id"], "sample_id": sid, "positions": steps})
+                    traces[i].append({"tool": "recursive_outer", "agent_id": agent["id"], "sample_id": sid, "positions": steps})
+            final_hidden = hidden
+        last = self.agents[-1]
+        chats = [messages(p, self.args.task, last["data_access"], agent=last["id"], incoming="[[FINAL]]") for p in clean_batch]
+        slots = [{"[[FINAL]]": final_hidden[i]} for i in range(batch_size)]
+        output = self.engine.features_batch(chats, slots, use_cache=False, need_logits=True)
+        path = getattr(self.args, "trace_events_path", None)
+        if path:
+            with Path(path).open("a") as handle:
+                for trace in traces:
+                    for item in trace:
+                        handle.write(json.dumps(item) + "\n")
+        return output["logits"], traces
+
     def predict_batch(self, batch):
         started = time.perf_counter()
         engines = [self.engine] + ([self.sender] if self.sender is not self.engine else []) + ([self.compressor] if self.compressor else [])
         before = [{k: v for k, v in e.usage.items()} for e in engines]
         rows = []
-        for patient in batch:
-            clean = {k: v for k, v in patient.items() if k not in {"labels", "ground_truth", "label"}}
-            logits, trace = self.predict_one(clean)
+        clean_batch = [{k: v for k, v in patient.items() if k not in {"labels", "ground_truth", "label"}} for patient in batch]
+        if self.method == "recursivemas" and len(clean_batch) > 1:
+            batch_logits, batch_traces = self._predict_recursivemas_batch(clean_batch)
+            pairs = [(batch_logits[i], batch_traces[i]) for i in range(len(clean_batch))]
+        else:
+            pairs = [self.predict_one(clean) for clean in clean_batch]
+        for patient, (logits, trace) in zip(batch, pairs):
             probability = float(logits[[self.engine.no_id, self.engine.yes_id]].softmax(-1)[1])
             if not 0 <= probability <= 1:
                 raise RuntimeError("Invalid baseline probability.")

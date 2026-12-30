@@ -456,7 +456,9 @@ def select_best(runs_root, output, expected_trials=5):
         identities.append(identity)
         checkpoint = checkpoint_path(value["checkpoint"])
         candidates.append({"checkpoint": str(checkpoint), "validation_auroc": score,
-            "learning_rate": value["learning_rate"], "best_epoch": value["best_epoch"],
+            "learning_rate": value["learning_rate"],
+            "learning_rate_index": value.get("trial_identity", {}).get("learning_rate_index"),
+            "best_epoch": value["best_epoch"],
             "system_card": str(path.parent / "system_card.json"), "run": str(path.parent)})
     if len(candidates) != expected_trials:
         raise ValueError(f"Expected {expected_trials} completed trials, found {len(candidates)}. Selection was not written.")
@@ -489,10 +491,64 @@ def training_identity(args, loader):
     else:
         source = json.loads((Path(args.output_dir) / "cohorts/train.json").read_text())
         source.pop("seed", None)
+    teacher_max = getattr(args, "teacher_max_new_tokens", None) or args.max_new_tokens
     return {"source": source, "model_id": args.model_id, "model_revision": args.model_revision,
             "task": args.task, "modalities": args.modalities, "teacher_seed": 42,
-            "teacher_max_tokens": args.max_new_tokens, "teacher_known_outcomes": "training only",
+            "teacher_max_tokens": teacher_max, "teacher_known_outcomes": "training only",
             "diagnosis_names_sha256": diagnosis_mapping_sha256(args.diagnosis_names_csv) if args.diagnosis_names_csv else None}
+
+
+def _batched_prepare_generate(engine, conversations, max_new_tokens, batch_size):
+    """Batched greedy generation for teacher targets (no continuous slots injected)."""
+    tokenizer = engine.tokenizer
+    eos = engine.model.generation_config.eos_token_id
+    eos_ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) - {None}
+    if tokenizer.eos_token_id is not None:
+        eos_ids.add(int(tokenizer.eos_token_id))
+    pad_id = tokenizer.pad_token_id
+    special = set(tokenizer.all_special_ids)
+
+    def sort_key(idx):
+        conv = conversations[idx]
+        text_len = 0
+        has_img = 0
+        for msg in conv:
+            content = msg.get("content", [])
+            if isinstance(content, str):
+                text_len += len(content)
+            else:
+                for part in content:
+                    if part.get("type") == "image":
+                        has_img = 1
+                    elif part.get("type") == "text":
+                        text_len += len(part.get("text", ""))
+        return (has_img, text_len)
+
+    order = sorted(range(len(conversations)), key=sort_key)
+    results = [None] * len(conversations)
+    with torch.inference_mode():
+        for start in range(0, len(order), batch_size):
+            chunk_idx = order[start:start + batch_size]
+            chunk_convs = [conversations[i] for i in chunk_idx]
+            inputs, images = engine.bridge.prepare(chunk_convs, check_length=False)
+            prompt_len = inputs["input_ids"].shape[1]
+            engine.bridge.check_length(prompt_len + max_new_tokens)
+            outputs = engine.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+            engine.usage["input_positions"] += int(inputs["attention_mask"].sum())
+            engine.usage["input_images"] += sum(images)
+            for row, orig_i in enumerate(chunk_idx):
+                raw_ids = outputs[row, prompt_len:].tolist()
+                clean_ids = []
+                for tid in raw_ids:
+                    tid = int(tid)
+                    if tid in eos_ids or (pad_id is not None and tid == pad_id):
+                        break
+                    clean_ids.append(tid)
+                engine.usage["generated_positions"] += len(clean_ids)
+                engine.usage["generated_text_tokens"] += sum(int(t not in special) for t in clean_ids)
+                text = tokenizer.decode(clean_ids, skip_special_tokens=True)
+                results[orig_i] = {"ids": clean_ids, "text": text}
+    return results
 
 
 def prepare_targets(args, model, processor, train_loader):
@@ -500,49 +556,79 @@ def prepare_targets(args, model, processor, train_loader):
     root = Path(args.output_dir)
     if not len(train_loader.dataset):
         raise ValueError("Target preparation requires a nonempty training cohort.")
+    manifest_path = root / "target_manifest.json"
+    if manifest_path.exists():
+        raise FileExistsError("Existing completed targets were preserved; use their completed manifest or a fresh directory.")
     path = root / "targets.sqlite"
-    if path.exists():
-        raise FileExistsError("Existing targets were preserved; use their completed manifest or a fresh directory.")
     engine = NativeEngine(model, processor, args)
     model.eval().requires_grad_(False)
     identity = training_identity(args, train_loader)
+    teacher_max = identity["teacher_max_tokens"]
+    prep_bs = max(1, int(getattr(args, "prepare_batch_size", 8)))
     db = sqlite3.connect(path)
-    db.execute("CREATE TABLE targets (sample_id TEXT PRIMARY KEY, stay_id TEXT NOT NULL, source_count INTEGER NOT NULL, payload TEXT NOT NULL)")
-    count = 0
-    available_count = 0
+    db.execute("CREATE TABLE IF NOT EXISTS targets (sample_id TEXT PRIMARY KEY, stay_id TEXT NOT NULL, source_count INTEGER NOT NULL, payload TEXT NOT NULL)")
+    existing = {row[0] for row in db.execute("SELECT sample_id FROM targets")}
+    count = len(existing)
+    available_count = sum(1 for row in db.execute("SELECT source_count FROM targets") if row[0] > 0)
+    pending_patients = []
+
+    def flush_chunk(chunk):
+        nonlocal count, available_count
+        if not chunk:
+            return
+        prompts, meta = [], []
+        records = {}
+        for patient in chunk:
+            key = sample_key(patient)
+            outcome = "Yes" if patient["labels"][LABEL_KEYS[args.task]] else "No"
+            clean = {k: v for k, v in patient.items() if k not in {"labels", "label", "ground_truth"}}
+            records[key] = {"sample_id": key, "stay_id": str(patient["stay_id"]), "plans": {}, "rationales": {},
+                            "available_modalities": list(patient["available_modalities"])}
+            for modality in args.modalities:
+                access = {modality: "all"}
+                prompts.append(messages(clean, args.task, access, agent=modality, instruction=PLAN))
+                meta.append((key, "plan", modality))
+                if modality in patient["available_modalities"]:
+                    prompts.append(messages(clean, args.task, access, agent=modality, instruction=TEACHER, outcome=outcome))
+                    meta.append((key, "rationale", modality))
+            prompts.append(messages(clean, args.task, {m: "all" for m in args.modalities},
+                                    instruction=TEACHER, outcome=outcome))
+            meta.append((key, "rationale", "all"))
+
+        generated = _batched_prepare_generate(engine, prompts, teacher_max, prep_bs)
+        for (key, kind, modality), out in zip(meta, generated):
+            if kind == "plan":
+                records[key]["plans"][modality] = {"ids": out["ids"], "text": out["text"]}
+            else:
+                text = out["text"].strip()
+                if not text:
+                    raise RuntimeError("Empty rationale target for " + key + "/" + modality)
+                records[key]["rationales"][modality] = text
+
+        for patient in chunk:
+            key = sample_key(patient)
+            source_count = len(patient["available_modalities"])
+            available_count += int(source_count > 0)
+            db.execute("INSERT OR REPLACE INTO targets VALUES (?, ?, ?, ?)",
+                       (key, str(patient["stay_id"]), source_count, json.dumps(records[key])))
+            existing.add(key)
+            count += 1
+        db.commit()
+        print(json.dumps({"phase": "prepare", "completed_training_examples": count}), flush=True)
+
     with torch.no_grad():
         for batch in train_loader:
             for patient in batch:
                 key = sample_key(patient)
-                seed = int(hashlib.sha256(("42:" + key).encode()).hexdigest()[:8], 16)
-                torch.manual_seed(seed)
-                if torch.cuda.is_available():
-                    torch.cuda.manual_seed_all(seed)
-                outcome = "Yes" if patient["labels"][LABEL_KEYS[args.task]] else "No"
-                clean = {k: v for k, v in patient.items() if k not in {"labels", "label", "ground_truth"}}
-                record = {"sample_id": key, "stay_id": str(patient["stay_id"]), "plans": {}, "rationales": {},
-                          "available_modalities": list(patient["available_modalities"])}
-                for modality in args.modalities:
-                    access = {modality: "all"}
-                    source = engine.generate(messages(clean, args.task, access, agent=modality, instruction=PLAN))
-                    record["plans"][modality] = {"ids": source["ids"], "text": source["text"]}
-                    if modality in patient["available_modalities"]:
-                        target = engine.generate(messages(clean, args.task, access, agent=modality, instruction=TEACHER, outcome=outcome))
-                        if not target["text"].strip():
-                            raise RuntimeError("Empty rationale target for " + key + "/" + modality)
-                        record["rationales"][modality] = target["text"].strip()
-                combined = engine.generate(messages(clean, args.task, {m: "all" for m in args.modalities},
-                                                     instruction=TEACHER, outcome=outcome))
-                if not combined["text"].strip():
-                    raise RuntimeError("Empty combined rationale target for " + key)
-                record["rationales"]["all"] = combined["text"].strip()
-                source_count = len(patient["available_modalities"])
-                available_count += int(source_count > 0)
-                db.execute("INSERT INTO targets VALUES (?, ?, ?, ?)", (key, str(patient["stay_id"]), source_count, json.dumps(record)))
-                count += 1
-            db.commit()
-            print(json.dumps({"phase": "prepare", "completed_training_examples": count}), flush=True)
-    if count != len(train_loader.dataset):
+                if key in existing:
+                    continue
+                pending_patients.append(patient)
+                if len(pending_patients) >= max(4, prep_bs):
+                    flush_chunk(pending_patients)
+                    pending_patients = []
+        flush_chunk(pending_patients)
+
+    if count < len(train_loader.dataset):
         raise RuntimeError("Teacher preparation did not cover the complete training cohort.")
     db.close()
     result = {"status": "completed", "protocol": "clinical_training_targets_v1", "identity": identity,
@@ -550,14 +636,38 @@ def prepare_targets(args, model, processor, train_loader):
               "stage1_eligible_examples": available_count, "stage1_no_available_source": count - available_count,
               "teacher_provenance": engine.bridge.provenance(), "usage": engine.usage,
               "validation_or_test_outcomes_used": False}
-    (root / "target_manifest.json").write_text(json.dumps(result, indent=2) + "\n")
+    manifest_path.write_text(json.dumps(result, indent=2) + "\n")
     return result
+
+
+def _compatible_target_identity(saved, expected):
+    if saved == expected:
+        return True
+    # Allow a larger superset teacher bank (e.g. N=1000) to serve nested subsets (N=10, 50, 100, 500).
+    for key in ("model_id", "model_revision", "task", "modalities", "teacher_seed",
+                "teacher_max_tokens", "teacher_known_outcomes", "diagnosis_names_sha256"):
+        if saved.get(key) != expected.get(key):
+            return False
+    s_src, e_src = saved.get("source", {}), expected.get("source", {})
+    if s_src.get("smoke_validation_only") or e_src.get("smoke_validation_only"):
+        return s_src == e_src
+    if s_src.get("dataset") != e_src.get("dataset") or s_src.get("cohort") != e_src.get("cohort"):
+        return False
+    if s_src.get("source_sha256") != e_src.get("source_sha256"):
+        return False
+    if s_src.get("stay_level_landmark") != e_src.get("stay_level_landmark"):
+        return False
+    if s_src.get("stay_ids") and e_src.get("stay_ids"):
+        return set(e_src["stay_ids"]).issubset(set(s_src["stay_ids"]))
+    return False
 
 
 class TargetBank:
     def __init__(self, path, expected_identity):
         self.manifest = json.loads(artifact(path, "target_manifest.json").read_text())
-        if self.manifest.get("status") != "completed" or self.manifest.get("protocol") != "clinical_training_targets_v1" or self.manifest.get("identity") != expected_identity:
+        if (self.manifest.get("status") != "completed"
+                or self.manifest.get("protocol") != "clinical_training_targets_v1"
+                or not _compatible_target_identity(self.manifest.get("identity"), expected_identity)):
             raise ValueError("Teacher targets do not match this training cohort and backbone.")
         database = Path(self.manifest["database"])
         if sha256(database) != self.manifest["database_sha256"]:
@@ -703,7 +813,7 @@ def recursive_outer_loss(architecture, patient, bank):
     return token_ce(output, ids)
 
 
-def latcom_loss(architecture, patient, negative, bank, update, total_updates):
+def latcom_loss(architecture, patient, negative, bank, update, total_updates, backward_scale=None):
     stage1 = architecture.phase == "latcom_stage1"
     record = bank.get(patient)
     agents = [a for a in architecture.agents if a["id"] in patient["available_modalities"]]
@@ -711,6 +821,7 @@ def latcom_loss(architecture, patient, negative, bank, update, total_updates):
         raise ValueError("LatCom has no available source modality for " + sample_key(patient))
     groups = [[a] for a in agents] if stage1 else [agents]
     losses = []
+    scalar_losses = []
     for group in groups:
         with torch.no_grad():
             sources = [(a["id"], architecture.tools.aligned_latent_rollout(patient, a, architecture.engine, architecture.alignment)[0]) for a in group]
@@ -734,7 +845,16 @@ def latcom_loss(architecture, patient, negative, bank, update, total_updates):
         alignment = js_divergence(result["logits"], reference["logits"].detach())
         alignment = alignment + .3 * (compressed.float().mean(0) - full.float().mean(0)).pow(2).sum()
         weights = latcom_stage1_weights(min(update, total_updates-1), total_updates)
-        losses.append(task + weights["contrast"] * contrast + weights["alignment"] * alignment)
+        group_loss = task + weights["contrast"] * contrast + weights["alignment"] * alignment
+        if backward_scale is not None:
+            if not torch.isfinite(group_loss):
+                raise RuntimeError("Nonfinite LatCom stage1 group loss at " + sample_key(patient))
+            (group_loss * (backward_scale / len(groups))).backward()
+            scalar_losses.append(float(group_loss.detach()))
+        else:
+            losses.append(group_loss)
+    if stage1 and backward_scale is not None:
+        return torch.tensor(sum(scalar_losses) / len(scalar_losses), device=architecture.engine.device)
     return torch.stack(losses).mean()
 
 
@@ -904,11 +1024,14 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
                             loss = recursive_inner_loss(architecture, patient, bank)
                         elif phase == "recursive_outer":
                             loss = recursive_outer_loss(architecture, patient, bank)
+                        elif phase == "latcom_stage1":
+                            loss = latcom_loss(architecture, patient, negative, bank, updates, planned, backward_scale=1.0 / count)
                         else:
                             loss = latcom_loss(architecture, patient, negative, bank, updates, planned)
                         if not torch.isfinite(loss):
                             raise RuntimeError("Nonfinite baseline loss at " + sample_key(patient))
-                        (loss / count).backward()
+                        if phase != "latcom_stage1":
+                            (loss / count).backward()
                         total_loss += float(loss.detach()); examples += 1
                 if not any(p.grad is not None and bool(torch.any(p.grad != 0)) for p in parameters):
                     raise RuntimeError("The training phase produced no nonzero parameter gradient.")

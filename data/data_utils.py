@@ -4974,6 +4974,9 @@ class CriticalSource:
         if set(self.modalities) != {"ehr", "dx"}:
             raise ValueError("The requested native experiments use exactly ehr and dx.")
         self.history = args.hourly_history_hours
+        self.stay_level_landmark = getattr(args, "stay_level_landmark", None)
+        if self.stay_level_landmark is not None and self.task == "mortality24":
+            raise ValueError("--stay_level_landmark applies to aki and sepsis, not mortality24.")
         self.ehr_method = args.ehr_serialization
         self.ram_bytes = args.native_ram_cache_mb * 1024**2
         folder = self.root / "processed" / self.task / self.cohort
@@ -5048,7 +5051,10 @@ class CriticalSource:
         self.descriptions = self._diagnosis_descriptions() if "dx" in self.modalities else {}
         self.provenance = {"backend": "critical_mm", "cohort": self.cohort, "task": self.task,
             "root": str(self.root), "cv_rep": args.cv_rep, "fold": args.fold,
-            "history_hours": self.history, "pairing": "none" if self.task == "mortality24" else "strict_next_hour",
+            "history_hours": self.history,
+            "stay_level_landmark": self.stay_level_landmark,
+            "pairing": ("stay_level_landmark" if self.stay_level_landmark is not None
+                        else "none" if self.task == "mortality24" else "strict_next_hour"),
             "files": {key: _file_identity(path) for key, path in self.paths.items()
                       if path.suffix == ".parquet" and path.exists()},
             "split_manifest_sha256": hashlib.sha256(self.paths["split_manifest"].read_bytes()).hexdigest(),
@@ -5226,7 +5232,83 @@ class CriticalSource:
         requested = getattr(args, f"num_{split}_samples")
         count = None if requested == "all" else int(requested)
         complete_only = split == "train" and args.train_complete_cases_only
-        rng = np.random.default_rng(args.seed)
+        landmark = self.stay_level_landmark
+        if landmark is not None:
+            scanned, eligible = 0, 0
+            previous_stay, previous_hour, closed_stays = None, None, set()
+            cur_code, cur_pre_pos, cur_post_any, cur_post_pos = None, False, False, False
+            codes, hours, targets = [], [], []
+
+            def flush_stay():
+                nonlocal eligible
+                if cur_code is not None and cur_post_any and not cur_pre_pos:
+                    if not complete_only or self.complete_metadata(cur_code, landmark):
+                        codes.append(cur_code)
+                        hours.append(landmark)
+                        targets.append(int(cur_post_pos))
+                        eligible += 1
+
+            for batch in tqdm(pq.ParquetFile(self.paths["outc"]).iter_batches(
+                    columns=["stay_id", "patient_id", "hour", "label_value"], batch_size=65536),
+                    desc=f"Select {self.cohort}/{self.task}@{landmark}h/{split}", unit="batch"):
+                data = batch.to_pydict()
+                scanned += len(data["stay_id"])
+                for offset, raw in enumerate(data["stay_id"]):
+                    key = normalize_id(raw, self.cohort)
+                    raw_hour = data["hour"][offset]
+                    if not _finite(raw_hour) or float(raw_hour) != int(raw_hour):
+                        raise ValueError("Native target hour is not an integer.")
+                    hour = int(raw_hour)
+                    if key != previous_stay:
+                        flush_stay()
+                        if key in closed_stays:
+                            raise ValueError("Native outcomes are not contiguous by stay; strict pairing needs checking.")
+                        if previous_stay is not None:
+                            closed_stays.add(previous_stay)
+                        previous_stay, previous_hour = key, hour
+                        code = self.lookup.get(key)
+                        cur_code = code if (code is not None and self.splits[code] == split) else None
+                        cur_pre_pos, cur_post_any, cur_post_pos = False, False, False
+                    else:
+                        if hour <= previous_hour:
+                            raise ValueError("Native outcome hours are duplicated or unsorted.")
+                        previous_hour = hour
+                    if cur_code is None:
+                        continue
+                    if normalize_id(data["patient_id"][offset], self.cohort) != self.patient_ids[cur_code]:
+                        raise ValueError("Outcome/static patient identity mismatch.")
+                    label = data["label_value"][offset]
+                    if not _finite(label) or float(label) not in (0., 1.):
+                        continue
+                    val = int(label)
+                    if hour <= landmark:
+                        if val == 1:
+                            cur_pre_pos = True
+                    else:
+                        cur_post_any = True
+                        if val == 1:
+                            cur_post_pos = True
+            flush_stay()
+            if not codes:
+                raise ValueError(f"No eligible stay-level {landmark}h native examples for {split}.")
+            if count is not None:
+                picked = _stratified_nested_indices(targets, count, seed=42)
+                codes = [codes[i] for i in picked]
+                hours = [hours[i] for i in picked]
+                targets = [targets[i] for i in picked]
+            values = (np.asarray(codes, np.int32), np.asarray(hours, np.int32), np.asarray(targets, np.uint8))
+            order = np.lexsort((values[1], values[0]))
+            values = tuple(value[order] for value in values)
+            if np.any(values[0][1:] == values[0][:-1]):
+                raise ValueError("Duplicate stay-level native prediction examples.")
+            digest = hashlib.sha256()
+            for array in values:
+                digest.update(array.tobytes())
+            print(f"Selected {len(values[0])}/{eligible} {split} stay-level@{landmark}h examples; "
+                  f"{len(np.unique(values[0]))} distinct stays.", flush=True)
+            return SampleIndex(*values, split, scanned, eligible, digest.hexdigest())
+
+        rng = np.random.default_rng(42)
         retained = []
         priorities = np.empty(0, dtype=np.float64)
         scanned, eligible = 0, 0
@@ -5272,7 +5354,7 @@ class CriticalSource:
             if not codes:
                 continue
             values = (np.asarray(codes, np.int32), np.asarray(hours, np.int32), np.asarray(targets, np.uint8))
-            if count is None:
+            if count is None or self.task == "mortality24":
                 retained.append(values)
             else:
                 ranks = rng.random(len(codes))
@@ -5285,6 +5367,9 @@ class CriticalSource:
         if not retained:
             raise ValueError(f"No eligible native examples for {split}.")
         values = tuple(np.concatenate([part[index] for part in retained]) for index in range(3))
+        if count is not None and self.task == "mortality24":
+            picked = _stratified_nested_indices(values[2].tolist(), count, seed=42)
+            values = tuple(value[picked] for value in values)
         order = np.lexsort((values[1], values[0]))
         values = tuple(value[order] for value in values)
         if self.task == "mortality24":
@@ -5318,18 +5403,20 @@ class CriticalSource:
             cached = all_hours, values
             self._stay_cache.put(code, cached, all_hours.nbytes + values.nbytes)
         hours, values = cached
-        if self.task != "mortality24" and not bool(np.any(hours == hour - 1)):
+        stay_level = self.task == "mortality24" or self.stay_level_landmark is not None
+        if not stay_level and not bool(np.any(hours == hour - 1)):
             raise ValueError(f"Native target h={hour} has no input grid row at h-1 for {self.ids[code]}.")
-        start = 0 if self.task == "mortality24" or self.history == 0 else max(0, hour - self.history)
-        selected = (hours >= start) & (hours <= 24 if self.task == "mortality24" else hours < hour)
+        start = 0 if stay_level or self.history == 0 else max(0, hour - self.history)
+        end_hour = 24 if self.task == "mortality24" else (self.stay_level_landmark if self.stay_level_landmark is not None else hour)
+        selected = (hours >= start) & (hours <= end_hour if stay_level else hours < hour)
         positions = np.flatnonzero(selected)
         rows = [{"hour": float(hours[i]), "source_line": int(i + 1),
                  "values": [_number(value) for value in values[i]]} for i in positions]
         static = {name: float(array[code]) if np.isfinite(array[code]) else None for name, array in self.statics.items()}
         return {"variables": self.variables, "canonical_variables": self.canonical, "catalog": self.catalog,
             "rows": rows, "static": static, "source_kind": "critical_mm",
-            "input_window": {"start_hour": start, "end_hour": 24 if self.task == "mortality24" else hour,
-                             "end_inclusive": self.task == "mortality24"},
+            "input_window": {"start_hour": start, "end_hour": end_hour,
+                             "end_inclusive": stay_level},
             "numeric": {"values": values[positions].copy(), "hours": hours[positions].copy(),
                         "observed": np.isfinite(values[positions]),
                         "static_values": np.asarray([static[k] if static[k] is not None else np.nan for k in STATIC], np.float32),
@@ -6095,16 +6182,61 @@ def _read_split(args, split):
     return records, path, digest.hexdigest()
 
 
-def _select_records(records, count, seed):
+def _stratified_nested_indices(labels, count, seed=42):
+    """Deterministic stratified nested prefix selection (10 ⊂ 50 ⊂ 100 ⊂ 500 ⊂ 1000)."""
+    n = len(labels)
+    if count > n:
+        raise ValueError(f"Requested {count} examples, but only {n} are eligible.")
+    pos = [i for i, y in enumerate(labels) if int(y) == 1]
+    neg = [i for i, y in enumerate(labels) if int(y) == 0]
+    rng = random.Random(seed)
+    rng.shuffle(pos)
+    rng.shuffle(neg)
+    if not pos or not neg:
+        return (pos + neg)[:count]
+    rate = len(pos) / n
+    result, pi, ni = [], 0, 0
+    while len(result) < count:
+        want_pos = pi < len(pos) and (ni >= len(neg) or (pi / max(1, len(result))) < rate)
+        if want_pos:
+            result.append(pos[pi]); pi += 1
+        else:
+            result.append(neg[ni]); ni += 1
+    return result
+
+
+def _select_records(records, count, seed, label_key=None):
     if count == "all":
         return list(records)
     if isinstance(count, bool) or not isinstance(count, int) or count < 1:
         raise ValueError("Stay count must be a positive integer or 'all'.")
     if count > len(records):
         raise ValueError(f"Requested {count} stays, but only {len(records)} are eligible.")
+    if label_key is not None:
+        labels = [int(float(row["labels"][label_key])) for row in records]
+        indices = _stratified_nested_indices(labels, count, seed=42)
+        return [records[i] for i in indices]
     ordered = list(records)
-    random.Random(seed).shuffle(ordered)
+    random.Random(42).shuffle(ordered)
     return ordered[:count]
+
+
+class _LengthSortedSampler:
+    """Order stays by (has_cxr, text_len) during inference to cut padding waste."""
+    def __init__(self, records):
+        self.order = sorted(
+            range(len(records)),
+            key=lambda i: (
+                "cxr" in _source_modalities(records[i]),
+                len(records[i].get("patient_summary_text") or "") + len(records[i].get("radiology_report_text") or ""),
+            ),
+        )
+
+    def __iter__(self):
+        return iter(self.order)
+
+    def __len__(self):
+        return len(self.order)
 
 
 def custom_collate_fn(batch):
@@ -6127,11 +6259,11 @@ def _make_loader(args, split, bundle, training=False):
     if complete_filter:
         eligible = [row for row in eligible if all(mod in _source_modalities(row) for mod in args.modalities)]
     count = getattr(args, f"num_{split}_samples")
-    selected = _select_records(eligible, count, args.seed)
+    label_key = LABEL_KEYS[args.task]
+    selected = _select_records(eligible, count, args.seed, label_key=label_key)
     if not selected:
         raise ValueError(f"No eligible stays in {split}.")
 
-    label_key = LABEL_KEYS[args.task]
     prepared = []
     for record in selected:
         labels = record.get("labels")
@@ -6149,7 +6281,7 @@ def _make_loader(args, split, bundle, training=False):
     manifest = {
         "dataset": args.dataset, "task": args.task, "split": split,
         "source_path": str(path), "source_sha256": source_hash,
-        "seed": args.seed, "requested_stays": count,
+        "seed": args.seed, "cohort_selection_seed": 42, "requested_stays": count,
         "source_stays": len(source_records), "eligible_stays": len(eligible),
         "selected_stays": len(prepared), "stay_ids": stay_ids,
         "stay_ids_sha256": hashlib.sha256(json.dumps(stay_ids).encode("utf-8")).hexdigest(),
@@ -6170,12 +6302,20 @@ def _make_loader(args, split, bundle, training=False):
         manifest_path.write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8")
     print(f"Cohort: {len(prepared)} stays; manifest: {manifest_path}", flush=True)
 
-    options = {
-        "batch_size": args.batch_size if training else args.inference_batch_size,
-        "shuffle": training, "num_workers": args.num_workers,
-        "collate_fn": custom_collate_fn,
-        "generator": torch.Generator().manual_seed(args.seed),
-    }
+    if training:
+        options = {
+            "batch_size": args.batch_size,
+            "shuffle": True, "num_workers": args.num_workers,
+            "collate_fn": custom_collate_fn,
+            "generator": torch.Generator().manual_seed(args.seed),
+        }
+    else:
+        options = {
+            "batch_size": args.inference_batch_size,
+            "sampler": _LengthSortedSampler(prepared),
+            "num_workers": args.num_workers,
+            "collate_fn": custom_collate_fn,
+        }
     if args.num_workers > 0:
         options.update(multiprocessing_context="spawn", persistent_workers=True)
     return DataLoader(ClinicalDataset(prepared, path, args), **options)

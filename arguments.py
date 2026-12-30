@@ -82,6 +82,8 @@ def args_parser():
     native.add_argument("--cv_rep", type=nonnegative_int, default=0)
     native.add_argument("--fold", type=nonnegative_int, default=0)
     native.add_argument("--hourly_history_hours", type=nonnegative_int, default=25)
+    native.add_argument("--stay_level_landmark", type=positive_int, default=None,
+        help="Optional stay-level landmark hour (e.g. 24) for aki/sepsis: uses hours 0..H to predict any post-H onset.")
     native.add_argument("--native_ram_cache_mb", type=positive_int, default=128)
     native.add_argument("--diagnosis_names_csv", default="builtin",
         help="builtin uses the supplied diagnosis mapping embedded in data_utils; a custom CSV path is also supported.")
@@ -120,6 +122,8 @@ def args_parser():
         help="One frozen five-rate manifest shared across every new proposal and ablation.")
     training.add_argument("--learning_rate_index", type=nonnegative_int, default=None,
         help="Zero based index 0 through 4 in the shared manifest.")
+    training.add_argument("--learning_rate_selection", default=None,
+        help="Optional completed selection.json (e.g. from seed 42) supplying the winning learning rate for replicate seeds.")
     training.add_argument("--batch_size", type=positive_int, default=3)
     training.add_argument("--inference_batch_size", type=positive_int, default=3)
     training.add_argument("--gradient_accumulation_steps", type=positive_int, default=1)
@@ -176,6 +180,10 @@ def args_parser():
     generation.add_argument("--top_k", type=nonnegative_int, default=50)
     generation.add_argument("--max_new_tokens", type=positive_int, default=512,
                             help="Output cap for structured choices and assessments; input is not truncated.")
+    generation.add_argument("--teacher_max_new_tokens", type=positive_int, default=None,
+                            help="Optional cap for prepare teacher plans/rationales (defaults to --max_new_tokens).")
+    generation.add_argument("--prepare_batch_size", type=positive_int, default=8,
+                            help="Batch size for batched greedy teacher preparation.")
 
     evaluation = parser.add_argument_group("Evaluation")
     evaluation.add_argument("--ece_bins", type=positive_int, default=5)
@@ -217,6 +225,10 @@ def validate_args(args):
             raise ValueError("These native experiments use --modalities ehr dx.")
         if args.ehr_max_hours is not None or args.ehr_max_lines is not None:
             raise ValueError("Native timing uses task bounds and hourly_history_hours; omit legacy EHR caps.")
+        if getattr(args, "stay_level_landmark", None) is not None and args.task == "mortality24":
+            raise ValueError("--stay_level_landmark applies to aki and sepsis, not mortality24.")
+    elif getattr(args, "stay_level_landmark", None) is not None:
+        raise ValueError("--stay_level_landmark is only supported for critical_mm aki/sepsis tasks.")
     if args.ehr_max_lines is not None:
         if args.ehr_max_lines < 2:
             raise ValueError("--ehr_max_lines must be at least 2.")

@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import random
 import sys
@@ -415,9 +416,26 @@ def main():
             raise ValueError("Communication-vector runs retain patient batch size 3.")
         if args.mode == "train":
             from training import load_rates
-            if not args.learning_rate_manifest or args.learning_rate_index not in range(5):
-                raise ValueError("Training requires one shared --learning_rate_manifest and --learning_rate_index 0..4.")
-            selected_rate = load_rates(args.learning_rate_manifest)[args.learning_rate_index]
+            if not args.learning_rate_manifest:
+                raise ValueError("Training requires one shared --learning_rate_manifest.")
+            rates = load_rates(args.learning_rate_manifest)
+            if getattr(args, "learning_rate_selection", None):
+                selection_path = os.path.abspath(args.learning_rate_selection)
+                with open(selection_path, "r", encoding="utf-8") as handle:
+                    selection = json.load(handle)
+                idx = selection.get("learning_rate_index")
+                if idx is None:
+                    lr_val = selection.get("learning_rate")
+                    matches = [i for i, r in enumerate(rates) if math.isclose(r, lr_val, rel_tol=1e-9, abs_tol=0.0)]
+                    if len(matches) != 1:
+                        raise ValueError(f"Could not match selected learning rate {lr_val} in manifest.")
+                    idx = matches[0]
+                if args.learning_rate_index is not None and args.learning_rate_index != idx:
+                    raise ValueError("--learning_rate_index conflicts with --learning_rate_selection.")
+                args.learning_rate_index = int(idx)
+            if args.learning_rate_index not in range(len(rates)):
+                raise ValueError("Training requires --learning_rate_index 0..4 or --learning_rate_selection.")
+            selected_rate = rates[args.learning_rate_index]
             if "learning_rate" in explicit and args.learning_rate != selected_rate:
                 raise ValueError("Explicit --learning_rate conflicts with the selected shared manifest entry.")
             args.learning_rate = selected_rate

@@ -38,14 +38,14 @@ export AGENTI_REPO_DIR AGENTI_PYTHON AGENTI_ACCOUNT AGENTI_GPU_PARTITION AGENTI_
 export AGENTI_CONSTRAINT AGENTI_SHAMOUT_TIME AGENTI_REGULAR_TIME AGENTI_SHAMOUT_QOS AGENTI_REGULAR_QOS
 [[ -x "$AGENTI_PYTHON" ]] || { printf 'Python executable missing: %s\n' "$AGENTI_PYTHON" >&2; exit 1; }
 
-# Task | dataset | task argument | cohort | modalities | existing input directory
+# Task | dataset | task argument | cohort | modalities | existing input directory | stay-level landmark
 TASKS=(
-  "mimic/mortality|mimic|mortality||ehr,cxr,rr,ps|/scratch/baj321/MedAgent/datasets/multimodal_dataset_splits"
-  "mimic/los|mimic|los||ehr,cxr,rr,ps|/scratch/baj321/MedAgent/datasets/los_multimodal_dataset_splits"
-  "inspire/mortality24|critical_mm|mortality24|inspire|ehr,dx|/scratch/baj321/critical-mm-data/data"
-  "inspire/aki|critical_mm|aki|inspire|ehr,dx|/scratch/baj321/critical-mm-data/data"
-  "eicu/mortality24|critical_mm|mortality24|eicu|ehr,dx|/scratch/baj321/critical-mm-data/data"
-  "eicu/sepsis|critical_mm|sepsis|eicu|ehr,dx|/scratch/baj321/critical-mm-data/data"
+  "mimic/mortality|mimic|mortality||ehr,cxr,rr,ps|/scratch/baj321/MedAgent/datasets/multimodal_dataset_splits|"
+  "mimic/los|mimic|los||ehr,cxr,rr,ps|/scratch/baj321/MedAgent/datasets/los_multimodal_dataset_splits|"
+  "omix/mortality24|critical_mm|mortality24|omix|ehr,dx|/scratch/baj321/critical-mm-data/data|"
+  "inspire/mortality24|critical_mm|mortality24|inspire|ehr,dx|/scratch/baj321/critical-mm-data/data|"
+  "nwicu/aki|critical_mm|aki|nwicu|ehr,dx|/scratch/baj321/critical-mm-data/data|24"
+  "omix/sepsis|critical_mm|sepsis|omix|ehr,dx|/scratch/baj321/critical-mm-data/data|24"
 )
 # Key | backbone | frozen GPUs | full training GPUs | full training host RAM GiB
 BACKBONES=(
@@ -103,12 +103,13 @@ common_arguments() {
     COMMON=(--dataset "$DATASET" --task "$TASK_ARGUMENT" --data_dir "$DATA_DIR"
         --modalities "${MODALITIES[@]}" --model_id "$MODEL_ID" --hf_cache "$HF_CACHE"
         --dtype bfloat16 --seed "$1" --batch_size 3 --inference_batch_size 3 --num_workers 4
-        --num_train_samples all --num_val_samples all --num_test_samples all
+        --num_train_samples 1000 --num_val_samples 500 --num_test_samples all
         --no-train_complete_cases_only --ece_bins 5 --bootstraps 0)
     if ((FROZEN_GPUS > 1)); then COMMON+=(--max_memory_per_gpu 30GiB); fi
     if [[ "$TASK_ARGUMENT" == los ]]; then COMMON+=(--los_label_provenance builtin); fi
     if [[ "$DATASET" == critical_mm ]]; then
         COMMON+=(--cohort "$COHORT" --critical_mm_repo "$CRITICAL_MM_REPO" --diagnosis_names_csv builtin)
+        if [[ -n "${LANDMARK:-}" ]]; then COMMON+=(--stay_level_landmark "$LANDMARK"); fi
     fi
 }
 
@@ -116,7 +117,7 @@ VARIANTS=(proposal no_self no_peers all_modalities single_agent shared_all)
 for VALUE in "${VARIANT_FILTER[@]}"; do matches "$VALUE" "${VARIANTS[@]}" || { printf 'Unknown variant: %s\n' "$VALUE" >&2; exit 1; }; done
 ((${#METHOD_FILTER[@]} == 0)) || { printf 'Use --variants for ablations.\n' >&2; exit 1; }
 for TASK_ROW in "${TASKS[@]}"; do
-    IFS='|' read -r TASK_KEY DATASET TASK_ARGUMENT COHORT MODALITY_LIST DATA_DIR <<<"$TASK_ROW"
+    IFS='|' read -r TASK_KEY DATASET TASK_ARGUMENT COHORT MODALITY_LIST DATA_DIR LANDMARK <<<"$TASK_ROW"
     matches "$TASK_KEY" "${TASK_FILTER[@]}" || continue
     LAYOUT=ehr_dx; [[ "$DATASET" != mimic ]] || LAYOUT=mimic
     for MODEL_ROW in "${BACKBONES[@]}"; do
@@ -143,17 +144,28 @@ for TASK_ROW in "${TASKS[@]}"; do
                     LABEL="ablations/$TASK_KEY/$MODEL_KEY/seed$SEED/$VARIANT/hop$HOP"
                     OUTPUT="$AGENTI_REPO_DIR/results/experiments/$LABEL"
                     PARENTS=""
-                    for LR_INDEX in 0 1 2 3 4; do
-                        TRIAL="$LABEL/train_lr$LR_INDEX"
-                        plan_job "$TRIAL" train "$CARD" "$FROZEN_GPUS" "$((8*FROZEN_GPUS))" "$((96*FROZEN_GPUS))" "" "$OUTPUT" \
+                    if [[ "$SEED" == "42" ]]; then
+                        for LR_INDEX in 0 1 2 3 4; do
+                            TRIAL="$LABEL/train_lr$LR_INDEX"
+                            plan_job "$TRIAL" train "$CARD" "$FROZEN_GPUS" "$((8*FROZEN_GPUS))" "$((96*FROZEN_GPUS))" "" "$OUTPUT" \
+                                "$AGENTI_PYTHON" "$AGENTI_REPO_DIR/main.py" \
+                                --mode train --training_method vectors --system_card "$CARD" \
+                                "${COMMON[@]}" --learning_rate_manifest "$AGENTI_REPO_DIR/System_Cards/shared_learning_rates.json" \
+                                --learning_rate_index "$LR_INDEX" --output_dir "$OUTPUT/trials/lr$LR_INDEX"
+                            PARENTS="${PARENTS:+$PARENTS|}$TRIAL"
+                        done
+                    else
+                        SEED42_LABEL="ablations/$TASK_KEY/$MODEL_KEY/seed42/$VARIANT/hop$HOP"
+                        SEED42_OUTPUT="$AGENTI_REPO_DIR/results/experiments/$SEED42_LABEL"
+                        TRIAL="$LABEL/train_selected"
+                        plan_job "$TRIAL" train "$CARD" "$FROZEN_GPUS" "$((8*FROZEN_GPUS))" "$((96*FROZEN_GPUS))" "$SEED42_LABEL/test" "$OUTPUT" \
                             "$AGENTI_PYTHON" "$AGENTI_REPO_DIR/main.py" \
                             --mode train --training_method vectors --system_card "$CARD" \
                             "${COMMON[@]}" --learning_rate_manifest "$AGENTI_REPO_DIR/System_Cards/shared_learning_rates.json" \
-                            --learning_rate_index "$LR_INDEX" --output_dir "$OUTPUT/trials/lr$LR_INDEX"
-                        PARENTS="${PARENTS:+$PARENTS|}$TRIAL"
-                    done
-                    # This test job depends on all five trials. It selects validation AUROC first,
-                    # then runs the inference command below. No separate CPU selection job is added.
+                            --learning_rate_selection "$SEED42_OUTPUT/selection.json" --output_dir "$OUTPUT/trials/selected"
+                        PARENTS="$TRIAL"
+                    fi
+                    # Seed 42 selects best validation AUROC across 5 LR trials; seeds 77/273 reuse that LR.
                     plan_job "$LABEL/test" test_select "$CARD" "$FROZEN_GPUS" "$((8*FROZEN_GPUS))" "$((96*FROZEN_GPUS))" "$PARENTS" "$OUTPUT" \
                         "$AGENTI_PYTHON" "$AGENTI_REPO_DIR/main.py" \
                         --mode inference --training_method none --system_card "$CARD" \
@@ -306,9 +318,10 @@ def script_text(node, config):
     if node['select_before_test']:
         # Selection is CPU work at the start of this existing GPU test job.
         root = Path(node['output_root'])
+        expected = str(max(1, len(node['depends_on'])))
         lines.append(shlex.join([config['python'], str(Path(node['cwd']) / 'training.py'), 'select',
                                  '--runs-root', str(root / 'trials'), '--output', str(root / 'selection.json'),
-                                 '--expected-trials', '5']))
+                                 '--expected-trials', expected]))
     lines.append('exec ' + shlex.join(node['argv']))
     return '\n'.join(lines) + '\n'
 

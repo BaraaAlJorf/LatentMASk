@@ -38,14 +38,14 @@ export AGENTI_REPO_DIR AGENTI_PYTHON AGENTI_ACCOUNT AGENTI_GPU_PARTITION AGENTI_
 export AGENTI_CONSTRAINT AGENTI_SHAMOUT_TIME AGENTI_REGULAR_TIME AGENTI_SHAMOUT_QOS AGENTI_REGULAR_QOS
 [[ -x "$AGENTI_PYTHON" ]] || { printf 'Python executable missing: %s\n' "$AGENTI_PYTHON" >&2; exit 1; }
 
-# Task | dataset | task argument | cohort | modalities | existing input directory
+# Task | dataset | task argument | cohort | modalities | existing input directory | stay-level landmark
 TASKS=(
-  "mimic/mortality|mimic|mortality||ehr,cxr,rr,ps|/scratch/baj321/MedAgent/datasets/multimodal_dataset_splits"
-  "mimic/los|mimic|los||ehr,cxr,rr,ps|/scratch/baj321/MedAgent/datasets/los_multimodal_dataset_splits"
-  "inspire/mortality24|critical_mm|mortality24|inspire|ehr,dx|/scratch/baj321/critical-mm-data/data"
-  "inspire/aki|critical_mm|aki|inspire|ehr,dx|/scratch/baj321/critical-mm-data/data"
-  "eicu/mortality24|critical_mm|mortality24|eicu|ehr,dx|/scratch/baj321/critical-mm-data/data"
-  "eicu/sepsis|critical_mm|sepsis|eicu|ehr,dx|/scratch/baj321/critical-mm-data/data"
+  "mimic/mortality|mimic|mortality||ehr,cxr,rr,ps|/scratch/baj321/MedAgent/datasets/multimodal_dataset_splits|"
+  "mimic/los|mimic|los||ehr,cxr,rr,ps|/scratch/baj321/MedAgent/datasets/los_multimodal_dataset_splits|"
+  "omix/mortality24|critical_mm|mortality24|omix|ehr,dx|/scratch/baj321/critical-mm-data/data|"
+  "inspire/mortality24|critical_mm|mortality24|inspire|ehr,dx|/scratch/baj321/critical-mm-data/data|"
+  "nwicu/aki|critical_mm|aki|nwicu|ehr,dx|/scratch/baj321/critical-mm-data/data|24"
+  "omix/sepsis|critical_mm|sepsis|omix|ehr,dx|/scratch/baj321/critical-mm-data/data|24"
 )
 # Key | backbone | frozen GPUs | full training GPUs | full training host RAM GiB
 BACKBONES=(
@@ -103,12 +103,14 @@ common_arguments() {
     COMMON=(--dataset "$DATASET" --task "$TASK_ARGUMENT" --data_dir "$DATA_DIR"
         --modalities "${MODALITIES[@]}" --model_id "$MODEL_ID" --hf_cache "$HF_CACHE"
         --dtype bfloat16 --seed "$1" --batch_size 3 --inference_batch_size 3 --num_workers 4
-        --num_train_samples all --num_val_samples all --num_test_samples all
+        --num_train_samples 1000 --num_val_samples 500 --num_test_samples all
+        --teacher_max_new_tokens 192 --prepare_batch_size 8
         --no-train_complete_cases_only --ece_bins 5 --bootstraps 0)
     if ((FROZEN_GPUS > 1)); then COMMON+=(--max_memory_per_gpu 30GiB); fi
     if [[ "$TASK_ARGUMENT" == los ]]; then COMMON+=(--los_label_provenance builtin); fi
     if [[ "$DATASET" == critical_mm ]]; then
         COMMON+=(--cohort "$COHORT" --critical_mm_repo "$CRITICAL_MM_REPO" --diagnosis_names_csv builtin)
+        if [[ -n "${LANDMARK:-}" ]]; then COMMON+=(--stay_level_landmark "$LANDMARK"); fi
     fi
 }
 
@@ -117,7 +119,7 @@ declare -A BATCH_CACHE=()
 for VALUE in "${METHOD_FILTER[@]}"; do matches "$VALUE" "${METHODS[@]}" || { printf 'Unknown method: %s\n' "$VALUE" >&2; exit 1; }; done
 ((${#VARIANT_FILTER[@]} == 0 && ${#HOP_FILTER[@]} == 0)) || { printf 'Use --methods for baselines.\n' >&2; exit 1; }
 for TASK_ROW in "${TASKS[@]}"; do
-    IFS='|' read -r TASK_KEY DATASET TASK_ARGUMENT COHORT MODALITY_LIST DATA_DIR <<<"$TASK_ROW"
+    IFS='|' read -r TASK_KEY DATASET TASK_ARGUMENT COHORT MODALITY_LIST DATA_DIR LANDMARK <<<"$TASK_ROW"
     matches "$TASK_KEY" "${TASK_FILTER[@]}" || continue
     for MODEL_ROW in "${BACKBONES[@]}"; do
         IFS='|' read -r MODEL_KEY MODEL_ID FROZEN_GPUS FULL_GPUS FULL_MEMORY <<<"$MODEL_ROW"
@@ -156,9 +158,7 @@ for TASK_ROW in "${TASKS[@]}"; do
                 for PHASE in "${PHASES[@]}"; do
                     GPUS="$FROZEN_GPUS"; CPUS=$((8*GPUS)); MEMORY=$((96*GPUS))
                     case "$PHASE" in interlat|latcom_stage*) GPUS="$FULL_GPUS"; CPUS=$((16*GPUS)); MEMORY="$FULL_MEMORY" ;; esac
-                    # Stage 1 retains a positive and negative receiver graph per
-                    # modality alongside CPU FP32 optimizer states.
-                    if [[ "$PHASE" == latcom_stage1 ]] && ((FULL_GPUS == 2)); then MEMORY=896; fi
+                    # Per-modality backward in latcom_stage1 keeps host RAM within FULL_MEMORY (640 GiB).
                     BATCH_KEY="$CARD/$PHASE"
                     BATCH_SIZE="${BATCH_CACHE[$BATCH_KEY]:-}"
                     if [[ -z "$BATCH_SIZE" ]]; then
