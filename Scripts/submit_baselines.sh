@@ -156,6 +156,8 @@ for TASK_ROW in "${TASKS[@]}"; do
                 matches "$METHOD" "${METHOD_FILTER[@]}" || continue
                 # Model-size scaling backbones (26B/27B) run SingleAgent baseline only (paired with proposal_hop1).
                 if ((IS_SCALING_MODEL == 1)) && [[ "$METHOD" != single_agent ]]; then continue; fi
+                # Deterministic training-free baselines (greedy decoding) are identical across seeds; run seed 42 only.
+                if [[ "$SEED" != "42" && ( "$METHOD" == single_agent || "$METHOD" == text_mas || "$METHOD" == latentmas ) ]]; then continue; fi
                 # The baseline card paths are explicit here.
                 case "$METHOD" in
                     single_agent) CARD="$AGENTI_REPO_DIR/System_Cards/Baselines/SingleAgent.json"; PHASES=() ;;

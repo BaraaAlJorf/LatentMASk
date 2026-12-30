@@ -811,6 +811,13 @@ class CommunicationVectors(nn.Module):
         self.queries = nn.Parameter(values.clone())
 
 
+COMMUNICATE_FINDINGS = (
+    "Assess the clinical question using only the supplied evidence. "
+    "Communicate the most relevant clinical findings and uncertainty for the task. "
+    "Do not invent findings."
+)
+
+
 class VectorArchitecture:
     """Exchange query readouts and self states through frozen modality agents."""
     def __init__(self, args, model, processor, system_card, bridge=None):
@@ -846,8 +853,9 @@ class VectorArchitecture:
         return self.train(False)
 
     def _prompt(self, patient, agent, round_index, messages, row):
-        """Use raw evidence initially, then only peer and private self states."""
+        """Communicate relevant findings on rounds < hops; predict Yes/No on the final round."""
         name, question = agent["id"], task_question(self.args.task, self.args, patient)
+        is_final = round_index == self.config["hops"]
         parts = [f"Task: {question}\nYour agent ID: {name}\n"]
         if self.args.task in {"aki", "sepsis"}:
             if "prediction_hour" not in patient:
@@ -878,14 +886,17 @@ class VectorArchitecture:
                 parts.append(f"\nMessage from {sender}:\n{marker}\n")
                 slots[marker] = messages[(sender, name)][row:row+1]
         queries = {}
-        for index, (sender, target) in enumerate(self.blocks.keys):
-            if sender != name:
-                continue
-            marker = f"[[CV_QUERY_{name}_{target}]]"
-            parts.append(f"\nReadout addressed to {target}:\n{marker}\n")
-            slots[marker] = self.blocks.queries[index:index+1]
-            queries[index] = marker
-        parts.append(f"\n{question}\nAnswer only using one word - Yes or No\nAnswer:")
+        if not is_final:
+            parts.append(f"\n{COMMUNICATE_FINDINGS}\n")
+            for index, (sender, target) in enumerate(self.blocks.keys):
+                if sender != name:
+                    continue
+                marker = f"[[CV_QUERY_{name}_{target}]]"
+                parts.append(f"\nReadout addressed to {target}:\n{marker}\n")
+                slots[marker] = self.blocks.queries[index:index+1]
+                queries[index] = marker
+        else:
+            parts.append(f"\n{question}\nAnswer only using one word - Yes or No\nAnswer:")
         content.append({"type": "text", "text": "".join(parts)})
         prompt = [{"role": "system", "content": [{"type": "text", "text": "You are a clinical reasoning agent. Use the supplied evidence and messages. Do not invent findings."}]}, {"role": "user", "content": content}]
         return prompt, slots, queries
@@ -900,20 +911,24 @@ class VectorArchitecture:
         started = time.perf_counter()
         messages, traces, logits = {}, [[] for _ in clean], []
         for round_index in range(self.config["hops"] + 1):
+            is_final = round_index == self.config["hops"]
             next_states, logits = {}, []
             for agent in self.agents:
                 built = [self._prompt(p, agent, round_index, messages, i) for i, p in enumerate(clean)]
                 result = self.bridge.forward([p[0] for p in built], [p[1] for p in built])
-                logits.append(result["answer_logits"])
-                for index, marker in built[0][2].items():
-                    next_states[index] = torch.cat([q[marker] for q in result["query_states"]], dim=0)
+                if is_final:
+                    logits.append(result["answer_logits"])
+                else:
+                    for index, marker in built[0][2].items():
+                        next_states[index] = torch.cat([q[marker] for q in result["query_states"]], dim=0)
                 for i in range(len(clean)):
                     traces[i].append({"kind": "vector_agent_pass", "agent_id": agent["id"], "round": round_index,
                         "raw_modalities": list(agent["data_access"]) if round_index == 0 else [],
                         "received_self": round_index > 0 and (agent["id"], agent["id"]) in messages,
                         "received_peers": [s for s in self.ids if s != agent["id"] and (s, agent["id"]) in messages] if round_index else [],
                         **result["counts"][i]})
-            messages = {edge: next_states[index] for edge, index in self.blocks.connection_index.items()}
+            if not is_final:
+                messages = {edge: next_states[index] for edge, index in self.blocks.connection_index.items()}
         # Every vocabulary token, including EOS, remains in the training loss.
         full_logits = torch.stack(logits, dim=1)
         binary = full_logits[..., [self.bridge.no_id, self.bridge.yes_id]].float().softmax(-1)
@@ -941,7 +956,7 @@ class VectorArchitecture:
                  "generated_positions": 0,
                  "latent_positions": sum(t["continuous_positions"] for trace in traces for t in trace),
                  "input_positions": sum(t["input_tokens"] for trace in traces for t in trace),
-                 "query_positions": len(clean) * len(self.blocks.keys) * (self.config["hops"] + 1),
+                 "query_positions": len(clean) * len(self.blocks.keys) * self.config["hops"],
                  "peer_message_positions": len(clean) * self.config["hops"] * sum(a != b for a, b in self.blocks.connection_index),
                  "self_message_positions": len(clean) * self.config["hops"] * sum(a == b for a, b in self.blocks.connection_index)}
         self.last_batch_usage, self.last_batch_seconds = usage, elapsed
@@ -957,6 +972,166 @@ class VectorArchitecture:
         targets = targets.to(device=logits.device, dtype=torch.long)
         token_ids = torch.where(targets == 1, self.bridge.yes_id, self.bridge.no_id)
         return F.cross_entropy(logits.float().flatten(0, 1), token_ids[:, None].expand(-1, len(self.ids)).flatten())
+
+
+def validate_text_communication_card(card, args):
+    card = resolve_card_layout(card, args)
+    allowed = {"schema_version", "name", "description", "execution_mode", "agents", "hops",
+               "self_connections", "peer_connections", "max_new_tokens", "aggregation", "provenance"}
+    check_fields(card, allowed, "text communication card", {"name", "agents", "hops"})
+    if card.get("schema_version") != 6 or card.get("execution_mode") != "text_communication":
+        raise ValueError("Use schema_version 6 and execution_mode text_communication.")
+    if card.get("aggregation", "mean") != "mean":
+        raise ValueError("Aggregation must be mean across predictors.")
+    hops = card["hops"]
+    if isinstance(hops, bool) or not isinstance(hops, int) or hops < 1:
+        raise ValueError("hops must be a positive integer.")
+    max_new_tokens = card.setdefault("max_new_tokens", 192)
+    if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int) or max_new_tokens < 1:
+        raise ValueError("max_new_tokens must be a positive integer.")
+    self_conn = card.setdefault("self_connections", True)
+    peer_conn = card.setdefault("peer_connections", True)
+    if not isinstance(self_conn, bool) or not isinstance(peer_conn, bool) or (not self_conn and not peer_conn):
+        raise ValueError("Enable at least one of self_connections or peer_connections.")
+    agents = card["agents"]
+    if not isinstance(agents, list) or not agents:
+        raise ValueError("agents must be a nonempty list.")
+    seen = set()
+    for agent in agents:
+        check_fields(agent, {"id", "data_access", "tools"}, "agent", {"id", "data_access", "tools"})
+        aid = nonempty_text(agent["id"], "agent ID")
+        if aid in seen:
+            raise ValueError(f"Duplicate agent ID: {aid}")
+        seen.add(aid)
+        if agent["tools"] != ["predict"]:
+            raise ValueError("Text communication agents use tools=['predict'].")
+        for mod, perm in agent["data_access"].items():
+            if mod not in args.modalities or perm != "all":
+                raise ValueError(f"Invalid modality access for {aid}: {mod}")
+    return card
+
+
+class TextCommunicationArchitecture:
+    """1-hop (or multi-hop) direct text communication matched to VectorArchitecture."""
+    def __init__(self, args, model, processor, system_card, bridge=None):
+        from backbones import ContinuousBackbone
+        self.args, self.model, self.processor = args, model, processor
+        self.system_card = validate_text_communication_card(system_card, args)
+        self.agents = self.system_card["agents"]
+        self.ids = [a["id"] for a in self.agents]
+        self.hops = self.system_card["hops"]
+        self.self_connections = self.system_card["self_connections"]
+        self.peer_connections = self.system_card["peer_connections"]
+        self.max_new_tokens = self.system_card["max_new_tokens"]
+        self.bridge = bridge or ContinuousBackbone(model, processor, args)
+        self.training = False
+
+    def train(self, mode=True):
+        self.training = False
+        self.model.eval()
+        return self
+
+    def eval(self):
+        return self.train(False)
+
+    def _prompt(self, patient, agent, round_index, messages, row):
+        name, question = agent["id"], task_question(self.args.task, self.args, patient)
+        is_final = round_index == self.hops
+        parts = [f"Task: {question}\nYour agent ID: {name}\n"]
+        if self.args.task in {"aki", "sepsis"}:
+            if "prediction_hour" not in patient:
+                raise ValueError("Hourly tasks require an explicit prediction hour.")
+            parts.append(f"Prediction hour: {patient['prediction_hour']}\n")
+        content = []
+        if round_index == 0:
+            for mod, permission in agent["data_access"].items():
+                view = get_modality_view(patient, mod, permission)
+                parts.append(f"\n{MODALITY_NAMES[mod]}:\n")
+                if mod == "cxr":
+                    if view["image"] is not None:
+                        content.append({"type": "image", "image": view["image"]})
+                        parts.append("Image attached.\n")
+                    else:
+                        parts.append("Not available.\n")
+                else:
+                    parts.append((view["text"] if view["available"] else "Not available.") + "\n")
+        else:
+            if self.self_connections and name in messages:
+                parts.append(f"\nYour private memory:\n{messages[name][row]}\n")
+            if self.peer_connections:
+                for sender in self.ids:
+                    if sender == name or sender not in messages:
+                        continue
+                    parts.append(f"\nMessage from {sender}:\n{messages[sender][row]}\n")
+        if not is_final:
+            parts.append(f"\n{COMMUNICATE_FINDINGS}\nReturn a concise clinical summary only.\nSummary:")
+        else:
+            parts.append(f"\n{question}\nAnswer only using one word - Yes or No\nAnswer:")
+        content.append({"type": "text", "text": "".join(parts)})
+        return [{"role": "system", "content": [{"type": "text", "text": "You are a clinical reasoning agent. Use the supplied evidence and messages. Do not invent findings."}]},
+                {"role": "user", "content": content}]
+
+    def predict_batch(self, batch):
+        if not batch:
+            raise ValueError("Cannot execute an empty patient batch.")
+        clean = [{k: v for k, v in p.items() if k not in {"labels", "label", "ground_truth"}} for p in batch]
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        started = time.perf_counter()
+        messages, traces, logits = {}, [[] for _ in clean], []
+        usage = {"input_positions": 0, "generated_positions": 0, "generated_text_tokens": 0,
+                 "latent_positions": 0, "input_images": 0}
+        for round_index in range(self.hops + 1):
+            is_final = round_index == self.hops
+            next_messages = {}
+            for agent in self.agents:
+                aid = agent["id"]
+                prompts = [self._prompt(p, agent, round_index, messages, i) for i, p in enumerate(clean)]
+                if not is_final:
+                    texts = generate_response(prompts, self.model, self.processor,
+                                              max_tokens=self.max_new_tokens, do_sample=False)
+                    cleaned_texts = [(t or "").strip() or "(no summary generated)" for t in texts]
+                    next_messages[aid] = cleaned_texts
+                    per_row_usage = getattr(self.model, "_last_native_usage", None) or [{} for _ in clean]
+                    for i, row_u in enumerate(per_row_usage):
+                        for key in ("input_positions", "generated_positions", "generated_text_tokens", "input_images"):
+                            usage[key] += int(row_u.get(key, 0))
+                        traces[i].append({"kind": "text_agent_communicate", "agent_id": aid, "round": round_index,
+                                          "summary_chars": len(cleaned_texts[i]),
+                                          "generated_text_tokens": int(row_u.get("generated_text_tokens", 0))})
+                else:
+                    with torch.inference_mode():
+                        result = self.bridge.forward(prompts, [{} for _ in prompts])
+                    logits.append(result["answer_logits"])
+                    for i, cnt in enumerate(result["counts"]):
+                        usage["input_positions"] += int(cnt.get("input_tokens", 0))
+                        usage["input_images"] += int(cnt.get("input_images", 0))
+                        traces[i].append({"kind": "text_agent_predict", "agent_id": aid, "round": round_index,
+                                          "input_tokens": int(cnt.get("input_tokens", 0))})
+            if not is_final:
+                messages = next_messages
+        full_logits = torch.stack(logits, dim=1)
+        binary = full_logits[..., [self.bridge.no_id, self.bridge.yes_id]].float().softmax(-1)
+        if not torch.isfinite(full_logits).all():
+            raise RuntimeError("Nonfinite TextMAS answer logits.")
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elapsed = time.perf_counter() - started
+        rows = []
+        for i, patient in enumerate(clean):
+            values = {name: float(binary[i, j, 1].detach()) for j, name in enumerate(self.ids)}
+            risk = math.fsum(values.values()) / len(values)
+            rows.append({"stay_id": str(patient["stay_id"]), "subject_id": patient.get("subject_id"),
+                **({"sample_id": str(patient["sample_id"]), "prediction_hour": patient["prediction_hour"]} if "sample_id" in patient else {}),
+                "task": self.args.task, "predictions": {LABEL_KEYS[self.args.task]: int(risk >= .5), PROBABILITY_KEYS[self.args.task]: risk},
+                "prediction_available": True, "prediction_failure": None, "agent_probabilities": values,
+                "predictor_ids": self.ids, "aggregation": "mean", "predictor_weights": {n: 1 / len(self.ids) for n in self.ids},
+                "protocol": "text_communication_v1", "execution_mode": "text_communication", "traces": traces[i],
+                "available_modalities": patient["available_modalities"], "complete_case": patient["complete_case"],
+                "active_inference_seconds_batch": elapsed, "batch_examples": len(clean),
+                "communication_hops": self.hops})
+        self.last_batch_usage, self.last_batch_seconds = usage, elapsed
+        return rows
 
 
 # Baseline tools have their own validated card vocabulary. They are not added

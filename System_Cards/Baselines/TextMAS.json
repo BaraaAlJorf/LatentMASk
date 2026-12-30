@@ -1,241 +1,82 @@
 {
-  "schema_version": 3,
-  "description": "Existing TextMAS tool communication with modality named agents and direct final Yes/No scoring; no generated assessment before prediction.",
-  "execution_mode": "schedule",
-  "communication": "text",
-  "schedule_repeats": 2,
-  "early_consensus": true,
+  "schema_version": 6,
+  "name": "TextMAS",
+  "description": "1-hop all-to-all text communication baseline matched to Proposal (hop1): each modality agent summarizes the most relevant clinical findings in Round 0, then receives self and peer summaries in Round 1 for direct Yes/No prediction.",
+  "execution_mode": "text_communication",
+  "hops": 1,
+  "self_connections": true,
+  "peer_connections": true,
+  "max_new_tokens": 192,
   "aggregation": "mean",
   "provenance": {
-    "implementation": "existing card based tools",
+    "implementation": "1-hop direct text communication matched to Proposal hop1",
     "final_prediction": "direct Yes/No",
-    "source": "existing TextMAS runtime",
+    "decoding": "greedy (do_sample=false)",
     "backbone_results_reused": false
   },
-  "name": "TextMAS",
   "layouts": {
     "mimic": {
+      "name": "TextMAS_mimic",
       "agents": [
         {
           "id": "ehr",
-          "tools": [
-            "summarize",
-            "query",
-            "answer",
-            "delegate",
-            "predict"
-          ],
           "data_access": {
             "ehr": "all"
           },
-          "initial_reads": [
-            "ehr"
-          ],
-          "max_rounds": 2,
-          "generation": {
-            "do_sample": false,
-            "max_new_tokens": 256
-          },
-          "system_access": "local",
-          "missingness_access": true,
-          "memory_access": true
+          "tools": [
+            "predict"
+          ]
         },
         {
           "id": "cxr",
-          "tools": [
-            "summarize",
-            "query",
-            "answer",
-            "delegate",
-            "predict"
-          ],
           "data_access": {
             "cxr": "all"
           },
-          "initial_reads": [
-            "cxr"
-          ],
-          "max_rounds": 2,
-          "generation": {
-            "do_sample": false,
-            "max_new_tokens": 256
-          },
-          "system_access": "local",
-          "missingness_access": true,
-          "memory_access": true
+          "tools": [
+            "predict"
+          ]
         },
         {
           "id": "rr",
-          "tools": [
-            "summarize",
-            "query",
-            "answer",
-            "delegate",
-            "predict"
-          ],
           "data_access": {
             "rr": "all"
           },
-          "initial_reads": [
-            "rr"
-          ],
-          "max_rounds": 2,
-          "generation": {
-            "do_sample": false,
-            "max_new_tokens": 256
-          },
-          "system_access": "local",
-          "missingness_access": true,
-          "memory_access": true
+          "tools": [
+            "predict"
+          ]
         },
         {
           "id": "ps",
-          "tools": [
-            "summarize",
-            "query",
-            "answer",
-            "delegate",
-            "predict"
-          ],
           "data_access": {
             "ps": "all"
           },
-          "initial_reads": [
-            "ps"
-          ],
-          "max_rounds": 2,
-          "generation": {
-            "do_sample": false,
-            "max_new_tokens": 256
-          },
-          "system_access": "local",
-          "missingness_access": true,
-          "memory_access": true
+          "tools": [
+            "predict"
+          ]
         }
-      ],
-      "edges": [
-        [
-          "ehr",
-          "cxr"
-        ],
-        [
-          "ehr",
-          "rr"
-        ],
-        [
-          "ehr",
-          "ps"
-        ],
-        [
-          "cxr",
-          "ehr"
-        ],
-        [
-          "cxr",
-          "rr"
-        ],
-        [
-          "cxr",
-          "ps"
-        ],
-        [
-          "rr",
-          "ehr"
-        ],
-        [
-          "rr",
-          "cxr"
-        ],
-        [
-          "rr",
-          "ps"
-        ],
-        [
-          "ps",
-          "ehr"
-        ],
-        [
-          "ps",
-          "cxr"
-        ],
-        [
-          "ps",
-          "rr"
-        ]
-      ],
-      "name": "TextMAS_mimic",
-      "schedule": [
-        "ehr",
-        "cxr",
-        "rr",
-        "ps"
       ]
     },
     "ehr_dx": {
+      "name": "TextMAS_ehr_dx",
       "agents": [
         {
           "id": "ehr",
-          "tools": [
-            "summarize",
-            "query",
-            "answer",
-            "delegate",
-            "predict"
-          ],
           "data_access": {
             "ehr": "all"
           },
-          "initial_reads": [
-            "ehr"
-          ],
-          "max_rounds": 2,
-          "generation": {
-            "do_sample": false,
-            "max_new_tokens": 256
-          },
-          "system_access": "local",
-          "missingness_access": true,
-          "memory_access": true
+          "tools": [
+            "predict"
+          ]
         },
         {
           "id": "dx",
-          "tools": [
-            "summarize",
-            "query",
-            "answer",
-            "delegate",
-            "predict"
-          ],
           "data_access": {
             "dx": "all"
           },
-          "initial_reads": [
-            "dx"
-          ],
-          "max_rounds": 2,
-          "generation": {
-            "do_sample": false,
-            "max_new_tokens": 256
-          },
-          "system_access": "local",
-          "missingness_access": true,
-          "memory_access": true
+          "tools": [
+            "predict"
+          ]
         }
-      ],
-      "edges": [
-        [
-          "ehr",
-          "dx"
-        ],
-        [
-          "dx",
-          "ehr"
-        ]
-      ],
-      "name": "TextMAS_ehr_dx",
-      "schedule": [
-        "ehr",
-        "dx"
       ]
     }
   }

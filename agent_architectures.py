@@ -32,6 +32,9 @@ def validate_system_card(card, args):
     if isinstance(card, dict) and card.get("execution_mode") == "communication_vectors":
         from tools import validate_vector_card
         return validate_vector_card(card, args)
+    if isinstance(card, dict) and card.get("execution_mode") == "text_communication":
+        from tools import validate_text_communication_card
+        return validate_text_communication_card(card, args)
     if isinstance(card, dict) and card.get("execution_mode") in {"latent", "latent_mas_paper"}:
         raise ValueError("Use the current proposal or baseline cards in System_Cards.")
     card = deepcopy(card)
@@ -318,4 +321,7 @@ def build_architecture(args, model, processor, system_card=None):
     if card.get("execution_mode") == "communication_vectors":
         from tools import VectorArchitecture
         return VectorArchitecture(args, model, processor, card)
+    if card.get("execution_mode") == "text_communication":
+        from tools import TextCommunicationArchitecture
+        return TextCommunicationArchitecture(args, model, processor, card)
     return AgentArchitecture(args, model, processor, card)
