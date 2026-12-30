@@ -751,13 +751,26 @@ def js_divergence(left, right):
     return .5 * ((p * (p.log() - mean.log())).sum(-1) + (q * (q.log() - mean.log())).sum(-1)).mean()
 
 
-def interlat_loss(architecture, patient, negative, bank):
+def _cached_interlat_send(architecture, patient, agent, ids, rollout_cache):
+    if rollout_cache is None:
+        hidden, _ = architecture.tools.interlat_send(patient, agent, ids)
+        return hidden
+    key = ("interlat", architecture.args.task, sample_key(patient), agent["id"], len(ids))
+    cached = rollout_cache.get(key)
+    if cached is None:
+        hidden, _ = architecture.tools.interlat_send(patient, agent, ids)
+        rollout_cache[key] = hidden.detach().cpu()
+        return hidden
+    return cached.to(device=architecture.engine.device, non_blocking=True)
+
+
+def interlat_loss(architecture, patient, negative, bank, rollout_cache=None):
     record, wrong = bank.get(patient), bank.get(negative)
     latent, plans, mismatched = [], [], []
     for agent in architecture.agents:
         ids = record["plans"][agent["id"]]["ids"]
-        hidden, _ = architecture.tools.interlat_send(patient, agent, ids)
-        other, _ = architecture.tools.interlat_send(negative, agent, wrong["plans"][agent["id"]]["ids"])
+        hidden = _cached_interlat_send(architecture, patient, agent, ids, rollout_cache)
+        other = _cached_interlat_send(architecture, negative, agent, wrong["plans"][agent["id"]]["ids"], rollout_cache)
         if len(other) < len(hidden):
             other = other.repeat((math.ceil(len(hidden) / len(other)), 1))[:len(hidden)] + torch.randn_like(hidden) * .01
         else:
@@ -813,7 +826,19 @@ def recursive_outer_loss(architecture, patient, bank):
     return token_ce(output, ids)
 
 
-def latcom_loss(architecture, patient, negative, bank, update, total_updates, backward_scale=None):
+def _cached_latcom_rollout(architecture, patient, agent, rollout_cache):
+    if rollout_cache is None:
+        return architecture.tools.aligned_latent_rollout(patient, agent, architecture.engine, architecture.alignment)[0]
+    key = ("latcom", architecture.args.task, sample_key(patient), agent["id"])
+    cached = rollout_cache.get(key)
+    if cached is None:
+        states = architecture.tools.aligned_latent_rollout(patient, agent, architecture.engine, architecture.alignment)[0]
+        rollout_cache[key] = states.detach().cpu()
+        return states
+    return cached.to(device=architecture.engine.device, non_blocking=True)
+
+
+def latcom_loss(architecture, patient, negative, bank, update, total_updates, backward_scale=None, rollout_cache=None):
     stage1 = architecture.phase == "latcom_stage1"
     record = bank.get(patient)
     agents = [a for a in architecture.agents if a["id"] in patient["available_modalities"]]
@@ -824,7 +849,7 @@ def latcom_loss(architecture, patient, negative, bank, update, total_updates, ba
     scalar_losses = []
     for group in groups:
         with torch.no_grad():
-            sources = [(a["id"], architecture.tools.aligned_latent_rollout(patient, a, architecture.engine, architecture.alignment)[0]) for a in group]
+            sources = [(a["id"], _cached_latcom_rollout(architecture, patient, a, rollout_cache)) for a in group]
         compressed = architecture.tools.latcom_compress(patient, sources)
         rationale = record["rationales"][group[0]["id"] if stage1 else "all"]
         ids = architecture.engine.tokenizer.encode(rationale + "\nAnswer:", add_special_tokens=False) + binary_target(architecture, patient)
@@ -834,16 +859,20 @@ def latcom_loss(architecture, patient, negative, bank, update, total_updates, ba
             losses.append(task)
             continue
         with torch.no_grad():
-            wrong = [(a["id"], architecture.tools.aligned_latent_rollout(negative, a, architecture.engine, architecture.alignment)[0]) for a in group]
             full = torch.cat([value for _, value in sources])
             reference = architecture.tools.latcom_receive(patient, full, ids)
-        wrong_compressed = architecture.tools.latcom_compress(patient, wrong)
-        wrong_result = architecture.tools.latcom_receive(patient, wrong_compressed, ids)
-        # The paper leaves the displayed negative score implicit. This explicit
-        # receiver-loss margin is recorded as an implementation choice.
-        contrast = F.softplus((task - token_ce(wrong_result, ids) + .57) / 1.0)
         alignment = js_divergence(result["logits"], reference["logits"].detach())
         alignment = alignment + .3 * (compressed.float().mean(0) - full.float().mean(0)).pow(2).sum()
+        del result, reference, compressed, full
+        with torch.no_grad():
+            wrong = [(a["id"], _cached_latcom_rollout(architecture, negative, a, rollout_cache)) for a in group]
+        wrong_compressed = architecture.tools.latcom_compress(patient, wrong)
+        wrong_result = architecture.tools.latcom_receive(patient, wrong_compressed, ids)
+        wrong_ce = token_ce(wrong_result, ids)
+        del wrong_result, wrong_compressed
+        # The paper leaves the displayed negative score implicit. This explicit
+        # receiver-loss margin is recorded as an implementation choice.
+        contrast = F.softplus((task - wrong_ce + .57) / 1.0)
         weights = latcom_stage1_weights(min(update, total_updates-1), total_updates)
         group_loss = task + weights["contrast"] * contrast + weights["alignment"] * alignment
         if backward_scale is not None:
@@ -1033,6 +1062,7 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
         raise FileExistsError("Existing training output was preserved.")
     save_json(root / "training_metadata.json", metadata)
     best, stale, updates, rng = -math.inf, 0, 0, random.Random(args.seed)
+    rollout_cache = {}
     try:
         for epoch in range(1, training_epochs+1):
             sampler = getattr(train_loader, "sampler", None)
@@ -1053,15 +1083,15 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
                         architecture.tools.begin(patient)
                         negative = negative_example(patient, negative_pool, train_loader.dataset, rng) if phase in {"interlat", "latcom_stage1"} else None
                         if phase == "interlat":
-                            loss = interlat_loss(architecture, patient, negative, bank)
+                            loss = interlat_loss(architecture, patient, negative, bank, rollout_cache=rollout_cache)
                         elif phase == "recursive_inner":
                             loss = recursive_inner_loss(architecture, patient, bank)
                         elif phase == "recursive_outer":
                             loss = recursive_outer_loss(architecture, patient, bank)
                         elif phase == "latcom_stage1":
-                            loss = latcom_loss(architecture, patient, negative, bank, updates, planned, backward_scale=1.0 / count)
+                            loss = latcom_loss(architecture, patient, negative, bank, updates, planned, backward_scale=1.0 / count, rollout_cache=rollout_cache)
                         else:
-                            loss = latcom_loss(architecture, patient, negative, bank, updates, planned)
+                            loss = latcom_loss(architecture, patient, negative, bank, updates, planned, rollout_cache=rollout_cache)
                         if not torch.isfinite(loss):
                             raise RuntimeError("Nonfinite baseline loss at " + sample_key(patient))
                         if phase != "latcom_stage1":
@@ -1123,6 +1153,7 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
                     "error_type": type(error).__name__, "error": str(error)})
         raise
     finally:
+        rollout_cache.clear()
         bank.close()
 
 

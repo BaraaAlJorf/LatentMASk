@@ -2595,7 +2595,36 @@ class BaselineArchitecture:
         if self.method == "interlat":
             processor.tokenizer.add_special_tokens({"additional_special_tokens": ["<bop>", "<eop>"]})
             if len(processor.tokenizer) != model.get_input_embeddings().weight.shape[0]:
+                # Stage embedding/head resize on CPU and sync all CUDA devices to avoid
+                # multi-GPU async realloc/free races under expandable_segments.
+                if torch.cuda.is_available():
+                    for _idx in range(torch.cuda.device_count()):
+                        torch.cuda.synchronize(_idx)
+                in_emb = model.get_input_embeddings()
+                out_emb = model.get_output_embeddings()
+                in_dev = in_emb.weight.device
+                out_dev = out_emb.weight.device if out_emb is not None else None
+                tied = out_emb is not None and (in_emb.weight is out_emb.weight)
+                if in_dev.type == "cuda":
+                    in_emb.to("cpu")
+                if out_emb is not None and out_dev is not None and out_dev.type == "cuda":
+                    out_emb.to("cpu")
+                if torch.cuda.is_available():
+                    for _idx in range(torch.cuda.device_count()):
+                        torch.cuda.synchronize(_idx)
+                    torch.cuda.empty_cache()
                 model.resize_token_embeddings(len(processor.tokenizer), mean_resizing=False)
+                if in_dev.type == "cuda":
+                    model.get_input_embeddings().to(in_dev)
+                out_after = model.get_output_embeddings()
+                if out_after is not None and out_dev is not None and out_dev.type == "cuda":
+                    if tied:
+                        model.tie_weights()
+                    else:
+                        out_after.to(out_dev)
+                if torch.cuda.is_available():
+                    for _idx in range(torch.cuda.device_count()):
+                        torch.cuda.synchronize(_idx)
         self.engine = NativeEngine(model, processor, args)
         width, device = self.engine.width, self.engine.device
         self.blocks = nn.ModuleDict()
@@ -2611,14 +2640,26 @@ class BaselineArchitecture:
             self.blocks["interlat"].pre_ln.to(device=device, dtype=self.engine.bridge.dtype)
             self.blocks["interlat"].post_ln.to(device=device, dtype=self.engine.bridge.dtype)
             self.blocks["interlat"].adaptive_proj.to(device=device, dtype=self.engine.bridge.dtype)
-            self.sender = self._second_model(frozen_cpu_offload=self.phase == "interlat")
+            large_offload_models = {"Qwen/Qwen3.5-27B", "google/medgemma-2-26B-A4B-it"}
+            self.sender = self._second_model(
+                frozen_cpu_offload=(self.phase == "interlat" and args.model_id in large_offload_models)
+            )
         elif self.method == "recursivemas":
             self.blocks["inner"] = nn.ModuleDict({a["id"]: Adapter(width, "ln_res_adapter").to(device=device, dtype=self.engine.bridge.dtype) for a in self.agents})
             self.blocks["outer"] = nn.ModuleDict({a["id"]: CrossModelAdapter(width, width, "outer_ln_res_adapter").to(device=device, dtype=self.engine.bridge.dtype) for a in self.agents})
         elif self.method == "latcom":
             generator = torch.Generator(device=device).manual_seed(args.seed)
             self.blocks["slots"] = nn.ParameterDict({"queries": nn.Parameter(torch.randn((self.config["slots"], width), device=device, generator=generator) * .02)})
-            self.compressor = self._second_model(weights=self.saved.get("model_path") if self.saved else None)
+            max_mem = None
+            if (self.phase in {"latcom_stage1", "latcom_stage2"}
+                    and hasattr(self.model, "_frozen_weight_offloader")
+                    and torch.cuda.is_available() and torch.cuda.device_count() == 2):
+                # Reserve extra headroom on GPU 0, which also hosts FrozenWeightOffload receiver streaming and logits.
+                max_mem = {0: "22GiB", 1: "36GiB"}
+            self.compressor = self._second_model(
+                weights=self.saved.get("model_path") if self.saved else None,
+                max_memory=max_mem,
+            )
         if self.saved:
             state = torch.load(self.saved["adapter_path"], map_location=device, weights_only=True)
             result = self.blocks.load_state_dict(state, strict=False)
@@ -2634,11 +2675,12 @@ class BaselineArchitecture:
         else:
             self.learned_parameter_count = sum(p.numel() for p in self.trainable_parameters())
 
-    def _second_model(self, weights=None, frozen_cpu_offload=False):
+    def _second_model(self, weights=None, frozen_cpu_offload=False, max_memory=None):
         from backbones import load_continuous_backbone
         args = deepcopy(self.args)
         args.native_weights_path = weights
         args.native_frozen_cpu_offload = frozen_cpu_offload
+        args.native_max_memory = max_memory
         model, processor = load_continuous_backbone(args)
         return NativeEngine(model, processor, args)
 

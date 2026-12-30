@@ -142,8 +142,13 @@ def build_run_name(args):
 
 
 def load_architecture(args):
+    large_offload_models = {"Qwen/Qwen3.5-27B", "google/medgemma-2-26B-A4B-it"}
     if args.resolved_system_card.get("execution_mode") == "latent_baseline":
-        args.native_frozen_cpu_offload = (args.resolved_system_card["method"] == "latcom" and args.mode == "train")
+        args.native_frozen_cpu_offload = (
+            args.resolved_system_card["method"] == "latcom"
+            and args.mode == "train"
+            and args.model_id in large_offload_models
+        )
     if args.resolved_system_card.get("execution_mode") == "latent_baseline" and args.resolved_system_card["method"] == "interlat" and args.mode == "inference":
         from tools import checkpoint_info
         args.native_weights_path = checkpoint_info(args.latent_checkpoint)["model_path"]

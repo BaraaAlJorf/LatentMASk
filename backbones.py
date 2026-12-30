@@ -2035,10 +2035,85 @@ def _continuous_cache_dir(path, model_id):
     return str(candidates[0])
 
 
+def _ensure_triton_autotuner_threadsafe():
+    """Serialize Triton Autotuner.run/warmup per instance for multi-GPU autograd backward."""
+    import threading
+    try:
+        from triton.runtime.autotuner import Autotuner
+    except Exception:
+        return
+    if getattr(Autotuner, "_agenti_threadsafe_patched", False):
+        return
+    lock_guard = threading.Lock()
+    orig_run = Autotuner.run
+    orig_warmup = Autotuner.warmup
+
+    def _get_lock(self):
+        lock = getattr(self, "_agenti_lock", None)
+        if lock is None:
+            with lock_guard:
+                lock = getattr(self, "_agenti_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._agenti_lock = lock
+        return lock
+
+    def _safe_run(self, *args, **kwargs):
+        with _get_lock(self):
+            return orig_run(self, *args, **kwargs)
+
+    def _safe_warmup(self, *args, **kwargs):
+        with _get_lock(self):
+            return orig_warmup(self, *args, **kwargs)
+
+    Autotuner.run = _safe_run
+    Autotuner.warmup = _safe_warmup
+    Autotuner._agenti_threadsafe_patched = True
+
+
+def _ensure_sdpa_mask_aligned():
+    """Align CUDA SDPA attention_mask strideM to a multiple of 8 for mem_efficient backward."""
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        from transformers.integrations import sdpa_attention
+    except Exception:
+        return
+    orig = ALL_ATTENTION_FUNCTIONS.get("sdpa", sdpa_attention.sdpa_attention_forward)
+    if getattr(orig, "_agenti_mask_aligned", False):
+        return
+
+    def _aligned_sdpa_forward(module, query, key, value, attention_mask, *args, **kwargs):
+        if (attention_mask is not None and isinstance(attention_mask, torch.Tensor)
+                and attention_mask.is_cuda and attention_mask.ndim >= 2
+                and torch.is_grad_enabled()):
+            kv = attention_mask.shape[-1]
+            unaligned_stride = (attention_mask.stride(-1) != 1 or attention_mask.stride(-2) % 8 != 0)
+            unaligned_bool = (attention_mask.dtype == torch.bool and kv % 8 != 0)
+            if unaligned_stride or unaligned_bool:
+                aligned = ((kv + 7) // 8) * 8
+                if attention_mask.dtype == torch.bool:
+                    buf = torch.empty((*attention_mask.shape[:-1], aligned), dtype=query.dtype, device=attention_mask.device)
+                    view = buf[..., :kv]
+                    view.fill_(torch.finfo(query.dtype).min)
+                    view.masked_fill_(attention_mask, 0.0)
+                else:
+                    buf = torch.empty((*attention_mask.shape[:-1], aligned), dtype=attention_mask.dtype, device=attention_mask.device)
+                    view = buf[..., :kv]
+                    view.copy_(attention_mask)
+                attention_mask = view
+        return orig(module, query, key, value, attention_mask, *args, **kwargs)
+
+    _aligned_sdpa_forward._agenti_mask_aligned = True
+    ALL_ATTENTION_FUNCTIONS.register("sdpa", _aligned_sdpa_forward)
+    sdpa_attention.sdpa_attention_forward = _aligned_sdpa_forward
+
+
 def load_continuous_backbone(args):
     """Load supported native models from the configured existing HF cache."""
     import transformers
     _ensure_c_compiler()
+    _ensure_triton_autotuner_threadsafe()
+    _ensure_sdpa_mask_aligned()
     if args.model_id not in CONTINUOUS_MODELS:
         raise ValueError("The new communication method requires one of the five documented backbones.")
     factory = getattr(transformers, "AutoModelForMultimodalLM", None)
@@ -2062,8 +2137,13 @@ def load_continuous_backbone(args):
     frozen_offload = bool(getattr(args, "native_frozen_cpu_offload", False))
     if frozen_offload:
         kwargs["device_map"] = "cpu"
+    native_max_memory = getattr(args, "native_max_memory", None)
     memory_budget = getattr(args, "max_memory_per_gpu", None)
-    if memory_budget is not None and not frozen_offload:
+    if native_max_memory is not None and not frozen_offload:
+        if not torch.cuda.is_available():
+            raise ValueError("native_max_memory requires CUDA.")
+        kwargs["max_memory"] = dict(native_max_memory)
+    elif memory_budget is not None and not frozen_offload:
         import re
         if not re.fullmatch(r"[1-9][0-9]*(?:MiB|GiB)", memory_budget) or not torch.cuda.is_available():
             raise ValueError("max_memory_per_gpu requires CUDA and an explicit MiB or GiB budget.")
@@ -2076,6 +2156,9 @@ def load_continuous_backbone(args):
             bnb_4bit_quant_type=getattr(args, "quantization_type", "nf4"),
             bnb_4bit_use_double_quant=getattr(args, "double_quant", True), bnb_4bit_compute_dtype=compute)
     model = factory.from_pretrained(weights_path or args.model_id, **kwargs)
+    if torch.cuda.is_available() and not frozen_offload:
+        for _index in range(torch.cuda.device_count()):
+            torch.cuda.synchronize(_index)
     if args.mode == "train" and not frozen_offload and any(str(device) in {"cpu", "disk"} for device in getattr(model, "hf_device_map", {}).values()):
         raise RuntimeError("Differentiable training requires all backbone weights on the requested GPUs; CPU/disk weight offload was not enabled.")
     expected = CONTINUOUS_MODELS[args.model_id]
