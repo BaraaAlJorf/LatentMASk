@@ -884,6 +884,40 @@ def stage1_batches(loader, size):
         yield pending
 
 
+@torch.no_grad()
+def clip_grad_norm_safe(parameters, max_norm, error_if_nonfinite=True):
+    """Exact L2 grad clipping in FP32, chunking tensors >268M elements to avoid PyTorch 32-bit CUDA indexing bugs."""
+    grads = [p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        return torch.tensor(0.0)
+    sq_sum = 0.0
+    chunk = 1 << 28
+    for g in grads:
+        flat = g.detach().reshape(-1)
+        if flat.numel() <= chunk:
+            n = float(torch.linalg.vector_norm(flat.float(), 2.0).item())
+            sq_sum += n * n
+        else:
+            for start in range(0, flat.numel(), chunk):
+                n = float(torch.linalg.vector_norm(flat[start:start + chunk].float(), 2.0).item())
+                sq_sum += n * n
+    total_norm = math.sqrt(sq_sum)
+    if error_if_nonfinite and not math.isfinite(total_norm):
+        raise RuntimeError(
+            "The total norm of order 2.0 for gradients from `parameters` is non-finite, so it cannot be clipped."
+        )
+    clip_coef = float(max_norm) / (total_norm + 1e-6)
+    if clip_coef < 1.0:
+        for g in grads:
+            flat = g.reshape(-1)
+            if flat.numel() <= chunk:
+                g.mul_(clip_coef)
+            else:
+                for start in range(0, flat.numel(), chunk):
+                    flat[start:start + chunk].mul_(clip_coef)
+    return torch.tensor(total_norm)
+
+
 def audit_gradients(architecture):
     """Require every trained component family to receive a real gradient."""
     if architecture.method == "interlat":
@@ -1038,7 +1072,7 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
                 if updates == 0:
                     metadata["first_update_gradient_families"] = audit_gradients(architecture)
                     save_json(root / "training_metadata.json", metadata)
-                norm = torch.nn.utils.clip_grad_norm_(parameters, settings.get("max_grad_norm", 1.0), error_if_nonfinite=True)
+                norm = clip_grad_norm_safe(parameters, settings.get("max_grad_norm", 1.0), error_if_nonfinite=True)
                 optimizer.step(); scheduler.step(); updates += 1
                 if wandb_run is not None:
                     wandb_run.log({"train/mean_loss": total_loss/examples, "train/updates": updates, "train/gradient_norm": float(norm)})

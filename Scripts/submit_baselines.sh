@@ -49,10 +49,10 @@ TASKS=(
 )
 # Key | backbone | frozen GPUs | full training GPUs | full training host RAM GiB
 BACKBONES=(
-  "qwen4b|Qwen/Qwen3.5-4B|1|1|192"
-  "qwen9b|Qwen/Qwen3.5-9B|1|1|320"
+  "qwen4b|Qwen/Qwen3.5-4B|1|1|128"
+  "qwen9b|Qwen/Qwen3.5-9B|1|1|224"
   "qwen27b|Qwen/Qwen3.5-27B|2|2|640"
-  "medgemmaE4B|google/medgemma-2-E4B-it|1|1|320"
+  "medgemmaE4B|google/medgemma-2-E4B-it|1|1|160"
   "medgemma26b|google/medgemma-2-26B-A4B-it|2|2|640"
 )
 SEEDS=(42 77 273)
@@ -317,7 +317,7 @@ def config_from_environment():
             'cpu_partition': 'compute', 'protocol': 'direct_slurm_dag_v1',
             'limits_enforced_by': 'Slurm',
             'pools': {'shamout': {'qos': os.environ['AGENTI_SHAMOUT_QOS'], 'gpu_limit': 6, 'time_limit': shamout},
-                      'regular': {'qos': os.environ['AGENTI_REGULAR_QOS'], 'gpu_limit': 10, 'time_limit': regular}}}
+                      'regular': {'qos': os.environ['AGENTI_REGULAR_QOS'], 'gpu_limit': 12, 'time_limit': regular}}}
 
 
 def script_text(node, config):
@@ -471,7 +471,11 @@ def submit(nodes, config, directory):
             if status and status[0] in {'FAILED', 'CANCELLED', 'TIMEOUT', 'OUT_OF_MEMORY', 'NODE_FAIL', 'PREEMPTED'}:
                 raise ValueError('Previously submitted parent failed: ' + prior['label'])
             dependencies.append(prior['job_id'])
-        pool = min(config['pools'], key=lambda name: (queued[name] / config['pools'][name]['gpu_limit'], name != 'shamout'))
+        # Route high-RAM full-training jobs (>192G) to regular (no QoS RAM cap) so shamout's 960G cap never throttles GPUs.
+        if node['host_memory_gb'] > 192:
+            pool = 'regular'
+        else:
+            pool = min(config['pools'], key=lambda name: (queued[name] / config['pools'][name]['gpu_limit'], name != 'shamout'))
         script = jobs_dir / (node['name'] + '.sh')
         script.write_text(script_text(node, config))
         stdout, stderr = script.with_suffix('.out'), script.with_suffix('.err')
