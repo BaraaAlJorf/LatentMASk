@@ -3,7 +3,7 @@
   "description": "Existing TextMAS tool communication with modality named agents and direct final Yes/No scoring; no generated assessment before prediction.",
   "execution_mode": "schedule",
   "communication": "text",
-  "schedule_repeats": 3,
+  "schedule_repeats": 2,
   "early_consensus": true,
   "aggregation": "mean",
   "provenance": {
@@ -31,10 +31,9 @@
           "initial_reads": [
             "ehr"
           ],
-          "max_rounds": 3,
+          "max_rounds": 2,
           "generation": {
-            "do_sample": true,
-            "temperature": 0.6,
+            "do_sample": false,
             "max_new_tokens": 256
           },
           "system_access": "local",
@@ -56,10 +55,9 @@
           "initial_reads": [
             "cxr"
           ],
-          "max_rounds": 3,
+          "max_rounds": 2,
           "generation": {
-            "do_sample": true,
-            "temperature": 0.8,
+            "do_sample": false,
             "max_new_tokens": 256
           },
           "system_access": "local",
@@ -81,10 +79,9 @@
           "initial_reads": [
             "rr"
           ],
-          "max_rounds": 3,
+          "max_rounds": 2,
           "generation": {
-            "do_sample": true,
-            "temperature": 1.0,
+            "do_sample": false,
             "max_new_tokens": 256
           },
           "system_access": "local",
@@ -106,10 +103,9 @@
           "initial_reads": [
             "ps"
           ],
-          "max_rounds": 3,
+          "max_rounds": 2,
           "generation": {
-            "do_sample": true,
-            "temperature": 1.2,
+            "do_sample": false,
             "max_new_tokens": 256
           },
           "system_access": "local",
@@ -192,10 +188,9 @@
           "initial_reads": [
             "ehr"
           ],
-          "max_rounds": 3,
+          "max_rounds": 2,
           "generation": {
-            "do_sample": true,
-            "temperature": 0.6,
+            "do_sample": false,
             "max_new_tokens": 256
           },
           "system_access": "local",
@@ -217,10 +212,9 @@
           "initial_reads": [
             "dx"
           ],
-          "max_rounds": 3,
+          "max_rounds": 2,
           "generation": {
-            "do_sample": true,
-            "temperature": 0.8,
+            "do_sample": false,
             "max_new_tokens": 256
           },
           "system_access": "local",

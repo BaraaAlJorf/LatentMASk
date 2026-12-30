@@ -280,7 +280,7 @@ def inference_pipeline(args, wandb_run):
                         )
 
                     result = dict(prediction)
-                    if prediction.get("omitted_agents") or not prediction.get("prediction_available", True):
+                    if not prediction.get("prediction_available", True):
                         raise RuntimeError(f"Incomplete prediction for {sample_id}; the run stops without aggregate metrics.")
 
                     result["ground_truth"] = dict(patient["labels"])

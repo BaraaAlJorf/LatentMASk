@@ -274,7 +274,7 @@ class Toolbox:
         private = state["agents"][agent_id]
         # Target permissions remain enforced in Python. Do not spoon-feed a
         # replacement target after an error; the model sees its configured map.
-        menu = {k: {field: v[field] for field in ("description", "arguments", "target_required")}
+        menu = {k: {field: v[field] for field in ("description", "arguments", "target_required", "eligible_targets")}
                 for k, v in self.available_actions(state, agent_id).items()}
         images, clinical = self.clinical_context(state, agent_id)
         parts = ["Task: " + task_question(self.args.task, self.args, state["patient"]), "Your agent ID: " + agent_id,
