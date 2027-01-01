@@ -349,7 +349,10 @@ def script_text(node, config):
         lines.append(shlex.join([config['python'], str(Path(node['cwd']) / 'training.py'), 'select',
                                  '--runs-root', str(root / 'trials'), '--output', str(root / 'selection.json'),
                                  '--expected-trials', '5']))
-    lines.append('exec ' + shlex.join(node['argv']))
+    argv = list(node['argv'])
+    if node.get('resume_from_checkpoint'):
+        argv = [*argv, '--resume_from_checkpoint', node['resume_from_checkpoint']]
+    lines.append('exec ' + shlex.join(argv))
     return '\n'.join(lines) + '\n'
 
 
@@ -428,6 +431,13 @@ def retry_failed(nodes, state, directory):
         node.setdefault('attempts', []).append(attempt)
         node.pop('retry_intent')
         node.pop('job_id')
+        node.pop('resume_from_checkpoint', None)
+        if node.get('phase') == 'baseline_train':
+            preserved_out = Path(node['phase_output']).with_name(Path(node['phase_output']).name + '.failed-job-' + job)
+            if preserved_out.is_dir():
+                resume_files = sorted(preserved_out.rglob('resume_state.pt'))
+                if len(resume_files) == 1 and (resume_files[0].parent / 'last/baseline_checkpoint.json').is_file():
+                    node['resume_from_checkpoint'] = str(resume_files[0].parent.resolve())
         node.update(state='RETRY_READY')
         state['events'].append({'type': 'retry_failed_attempt', 'label': node['label'], **attempt})
         save(directory / 'state.json', state)
@@ -517,6 +527,8 @@ def submit(nodes, config, directory):
         node['requested_gres'], node['requested_constraint'] = gpu_request(node, config)
         if old and old.get('attempts'):
             node['attempts'] = old['attempts']
+        if old and old.get('resume_from_checkpoint'):
+            node['resume_from_checkpoint'] = old['resume_from_checkpoint']
         state['nodes'][node['name']] = node
         save(state_path, state)
         try:

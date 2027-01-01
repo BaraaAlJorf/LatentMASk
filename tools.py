@@ -2854,7 +2854,12 @@ class BaselineArchitecture:
         self.blocks = nn.ModuleDict()
         self.sender = self.engine
         self.compressor = None
-        saved_path = getattr(args, "baseline_initial", None) or getattr(args, "latent_checkpoint", None)
+        resume_dir = getattr(args, "resume_from_checkpoint", None)
+        saved_path = (
+            str(Path(resume_dir) / "last")
+            if (resume_dir and self.phase != "inference")
+            else (getattr(args, "baseline_initial", None) or getattr(args, "latent_checkpoint", None))
+        )
         self.saved = checkpoint_info(saved_path) if saved_path else None
         if self.saved:
             validate_checkpoint(self.saved, self.system_card, args, self.phase)

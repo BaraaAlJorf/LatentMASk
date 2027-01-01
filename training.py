@@ -698,7 +698,7 @@ class FP32MasterAdamW(torch.optim.Optimizer):
     original gradient is released after its update. Master weights and moments
     live on CPU under the explicit offload profile. Update equations are AdamW.
     """
-    def __init__(self, params, lr, betas=(.9, .999), eps=1e-8, weight_decay=0., chunk_elements=1 << 20, state_device="cpu"):
+    def __init__(self, params, lr, betas=(.9, .999), eps=1e-8, weight_decay=0., chunk_elements=1 << 24, state_device="cpu"):
         super().__init__(params, dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay))
         self.chunk_elements = chunk_elements
         self.state_device = state_device
@@ -722,11 +722,22 @@ class FP32MasterAdamW(torch.optim.Optimizer):
                 state["step"] += 1
                 gradient = parameter.grad.detach().reshape(-1)
                 master, first, second = [state[key].view(-1) for key in ("master", "first", "second")]
+                dev = parameter.device
+                p_flat = parameter.detach().view(-1) if parameter.is_contiguous() else None
                 for start in range(0, master.numel(), self.chunk_elements):
-                    end = min(start+self.chunk_elements, master.numel())
-                    adamw_chunk(master[start:end], gradient[start:end].to(device=master.device, dtype=torch.float32), first[start:end], second[start:end],
-                                step=state["step"], lr=group["lr"], betas=group["betas"], eps=group["eps"], decay=group["weight_decay"])
-                parameter.copy_(state["master"])
+                    end = min(start + self.chunk_elements, master.numel())
+                    m = master[start:end].to(dev)
+                    g = gradient[start:end].to(device=dev, dtype=torch.float32)
+                    f = first[start:end].to(dev)
+                    s = second[start:end].to(dev)
+                    adamw_chunk(m, g, f, s, step=state["step"], lr=group["lr"], betas=group["betas"], eps=group["eps"], decay=group["weight_decay"])
+                    if p_flat is not None:
+                        p_flat[start:end].copy_(m)
+                    master[start:end].copy_(m)
+                    first[start:end].copy_(f)
+                    second[start:end].copy_(s)
+                if p_flat is None:
+                    parameter.copy_(state["master"])
                 parameter.grad = None
         return None
 
@@ -1108,13 +1119,15 @@ def _validate_baseline(architecture, val_loader, task, val_cache):
 
 
 def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
+    import shutil
     if not len(train_loader.dataset) or not len(val_loader.dataset):
         raise ValueError("Baseline training requires nonempty train and validation cohorts.")
-    if args.resume_from_checkpoint:
-        raise ValueError("Baseline optimizer resume is not implemented; no checkpoint was silently restarted.")
     phase = architecture.phase
     allowed_initial = {"recursive_outer": "recursive_inner", "latcom_stage2": "latcom_stage1"}
-    if phase in allowed_initial and (not architecture.saved or architecture.saved["phase"] != allowed_initial[phase]):
+    allowed_phases = {allowed_initial[phase]} if phase in allowed_initial else set()
+    if args.resume_from_checkpoint:
+        allowed_phases.add(phase)
+    if phase in allowed_initial and (not architecture.saved or architecture.saved["phase"] not in allowed_phases):
         raise ValueError("This phase requires the completed " + allowed_initial[phase] + " checkpoint.")
     if not args.baseline_targets:
         raise ValueError("Baseline training requires the completed shared training targets.")
@@ -1148,8 +1161,8 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
                 "trainable_parameters": sum(p.numel() for p in parameters), "settings": settings,
                 "target_database_sha256": bank.manifest["database_sha256"], "patient_microbatch": 1,
                 "logical_batch_size": args.batch_size, "gradient_accumulation_steps": accumulation,
-                "optimizer_precision": "BF16 forward weights; CPU FP32 master weights and moments" if full_backbone else "BF16 adapters and AdamW states; FP32 loss calculations",
-                "partial_batches_retained": True, "optimizer_resume_supported": False,
+                "optimizer_precision": "BF16 forward weights; GPU-chunked CPU FP32 master weights and moments" if full_backbone else "BF16 adapters and AdamW states; FP32 loss calculations",
+                "partial_batches_retained": True, "optimizer_resume_supported": True,
                 "phase_eligible_examples": eligible, "phase_ineligible_no_available_source": len(train_loader.dataset)-eligible,
                 "planned_optimizer_updates": planned, "maximum_data_passes": training_epochs,
                 "native_backbone": architecture.engine.bridge.provenance(), "clinical_adaptations": architecture.system_card["provenance"]}
@@ -1161,12 +1174,35 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
     root = Path(args.output_dir)
     if (root / "training_summary.json").exists():
         raise FileExistsError("Existing training output was preserved.")
-    save_json(root / "training_metadata.json", metadata)
     best, stale, updates, rng = -math.inf, 0, 0, random.Random(args.seed)
+    start_epoch = 1
+    if args.resume_from_checkpoint:
+        resume_dir = Path(args.resume_from_checkpoint).expanduser().resolve()
+        resume_file = resume_dir / "resume_state.pt"
+        if not resume_file.is_file():
+            raise FileNotFoundError(f"Missing baseline resume state: {resume_file}")
+        saved_state = torch.load(resume_file, map_location="cpu", weights_only=False)
+        start_epoch = int(saved_state["epoch"]) + 1
+        updates = int(saved_state["updates"])
+        best = float(saved_state["best"])
+        stale = int(saved_state["stale"])
+        scheduler.load_state_dict(saved_state["scheduler"])
+        rng.setstate(saved_state["rng"])
+        if saved_state.get("optimizer") is not None and not full_backbone:
+            optimizer.load_state_dict(saved_state["optimizer"])
+        if (resume_dir / "best").is_dir() and not (root / "best").exists():
+            shutil.copytree(resume_dir / "best", root / "best")
+        if (resume_dir / "history.jsonl").is_file() and not (root / "history.jsonl").exists():
+            shutil.copy2(resume_dir / "history.jsonl", root / "history.jsonl")
+        metadata["resumed_from"] = str(resume_dir)
+        metadata["resumed_start_epoch"] = start_epoch
+        print(json.dumps({"phase": phase, "resumed_from": str(resume_dir), "start_epoch": start_epoch,
+                          "updates": updates, "best": best, "stale": stale}), flush=True)
+    save_json(root / "training_metadata.json", metadata)
     rollout_cache = {}
     val_cache = {}
     try:
-        for epoch in range(1, training_epochs+1):
+        for epoch in range(start_epoch, training_epochs+1):
             sampler = getattr(train_loader, "sampler", None)
             if hasattr(sampler, "set_epoch"):
                 sampler.set_epoch(epoch)
@@ -1233,8 +1269,26 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
                 handle.write(json.dumps(record) + "\n")
             print(json.dumps({"phase": phase, **record}), flush=True)
             patience = settings.get("early_stopping_patience", 0)
-            if updates >= planned or (not settings.get("max_updates") and patience and stale >= patience):
+            finished = epoch >= training_epochs or updates >= planned or (not settings.get("max_updates") and patience and stale >= patience)
+            if not finished and training_epochs > 1:
+                last_tmp = root / ".last_tmp"
+                if last_tmp.exists():
+                    shutil.rmtree(last_tmp)
+                save_checkpoint(architecture, last_tmp, metadata, epoch, score)
+                if (root / "last").exists():
+                    shutil.rmtree(root / "last")
+                last_tmp.rename(root / "last")
+                state_tmp = root / f".resume_state.{uuid4().hex}.tmp"
+                torch.save({"epoch": epoch, "updates": updates, "best": best, "stale": stale,
+                            "scheduler": scheduler.state_dict(), "rng": rng.getstate(),
+                            "optimizer": None if full_backbone else optimizer.state_dict()}, state_tmp)
+                os.replace(state_tmp, root / "resume_state.pt")
+            if finished:
                 break
+        if (root / "last").exists():
+            shutil.rmtree(root / "last", ignore_errors=True)
+        if (root / "resume_state.pt").exists():
+            (root / "resume_state.pt").unlink(missing_ok=True)
         save_json(root / "training_summary.json", {"status": "completed", "phase": phase,
                     "checkpoint": str((root / "best/baseline_checkpoint.json").resolve()), "metadata": metadata,
                     "updates": updates, "best_validation_auroc": best if phase != "recursive_inner" else None,

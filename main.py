@@ -149,10 +149,15 @@ def load_architecture(args):
             and args.mode == "train"
             and args.model_id in large_offload_models
         )
-    if args.resolved_system_card.get("execution_mode") == "latent_baseline" and args.resolved_system_card["method"] == "interlat" and args.mode == "inference":
-        from tools import checkpoint_info
-        args.native_weights_path = checkpoint_info(args.latent_checkpoint)["model_path"]
-        args.native_processor_from_weights = True
+    if args.resolved_system_card.get("execution_mode") == "latent_baseline" and args.resolved_system_card["method"] == "interlat":
+        if args.mode == "inference":
+            from tools import checkpoint_info
+            args.native_weights_path = checkpoint_info(args.latent_checkpoint)["model_path"]
+            args.native_processor_from_weights = True
+        elif args.mode == "train" and getattr(args, "resume_from_checkpoint", None):
+            from tools import checkpoint_info
+            args.native_weights_path = checkpoint_info(os.path.join(args.resume_from_checkpoint, "last"))["model_path"]
+            args.native_processor_from_weights = True
     model, processor = load_backbone(args)
 
     return build_architecture(
@@ -379,8 +384,6 @@ def main():
                 if args.seed != 42 or args.baseline_initial or args.latent_checkpoint:
                     raise ValueError("Shared target preparation uses teacher seed 42 and the original frozen backbone.")
             else:
-                if args.resume_from_checkpoint:
-                    raise ValueError("Baseline optimizer resume is not supported; no silent restart was performed.")
                 needs_initial = args.baseline_phase in {"latcom_stage2", "recursive_outer"}
                 if bool(args.baseline_initial) != needs_initial:
                     raise ValueError("Only the second training stage loads --baseline_initial from its completed predecessor.")
