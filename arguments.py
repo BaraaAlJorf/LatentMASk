@@ -157,6 +157,8 @@ def args_parser():
     checkpoints.add_argument("--agent_checkpoints", default=None,
                              help="JSON manifest mapping agent IDs to checkpoints.")
     checkpoints.add_argument("--resume_from_checkpoint", default=None)
+    checkpoints.add_argument("--resume_predictions", default=None,
+                             help="Partial predictions.jsonl from an interrupted inference run to resume from.")
     checkpoints.add_argument("--latent_checkpoint", default=None,
                              help="Latent best.pt, run directory, or selection.json.")
     latent = parser.add_argument_group("Vector execution")
@@ -205,6 +207,8 @@ def validate_args(args):
             raise ValueError("Model training requires --training_method.")
         if not args.train_target:
             raise ValueError("Model training requires --train_target.")
+        if getattr(args, "resume_predictions", None):
+            raise ValueError("--resume_predictions is for inference.")
         required_splits = ("train", "val")
     else:
         required_splits = (args.split,)

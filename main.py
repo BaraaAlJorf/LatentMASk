@@ -213,12 +213,47 @@ def inference_pipeline(args, wandb_run):
     seen_stays = set()
     usage_totals, active_seconds = {}, 0.0
 
+    resumed_map = {}
+    resume_path = getattr(args, "resume_predictions", None)
+    if resume_path:
+        if not os.path.isfile(resume_path):
+            raise FileNotFoundError(f"Resume predictions file not found: {resume_path}")
+        skipped_lines = 0
+        with open(resume_path, "r", encoding="utf-8") as rhandle:
+            for line in rhandle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    skipped_lines += 1
+                    continue
+                if (
+                    not isinstance(record, dict)
+                    or not record.get("prediction_available", True)
+                    or not isinstance(record.get("traces"), list)
+                    or not record["traces"]
+                ):
+                    skipped_lines += 1
+                    continue
+                key = str(record["sample_id"]) if native else str(record.get("stay_id", ""))
+                if not key or key in resumed_map:
+                    continue
+                resumed_map[key] = record
+        print(
+            f"[resume] Loaded {len(resumed_map)} completed predictions from {resume_path}"
+            + (f" (ignored {skipped_lines} truncated/incomplete lines)" if skipped_lines else ""),
+            flush=True,
+        )
+
     predictions_path = os.path.join(
         args.output_dir,
         "predictions.jsonl",
     )
 
     started = time.perf_counter()
+    resumed_used = 0
 
     with open(predictions_path, "w", encoding="utf-8") as handle:
         with torch.inference_mode():
@@ -230,74 +265,97 @@ def inference_pipeline(args, wandb_run):
                 ),
                 start=1,
             ):
-                # Outcome labels are reserved for evaluation.
-                inputs = [
-                    {
-                        key: value
-                        for key, value in patient.items()
-                        if key not in {
-                            "labels",
-                            "ground_truth",
-                            "label",
-                        }
-                    }
-                    for patient in batch
-                ]
-
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-                active_started = time.perf_counter()
-                batch_results = architecture.predict_batch(inputs)
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-                active_seconds += time.perf_counter() - active_started
-                if hasattr(architecture, "last_batch_usage"):
-                    for key, value in architecture.last_batch_usage.items():
-                        usage_totals[key] = usage_totals.get(key, 0) + value
-
-                if len(batch_results) != len(batch):
-                    raise RuntimeError(
-                        "Prediction count does not match batch size."
-                    )
-
-                for patient, prediction in zip(batch, batch_results):
+                to_run = []
+                batch_resumed = []
+                for patient in batch:
                     stay_id = str(patient["stay_id"])
+                    key = str(patient.get("sample_id", stay_id)) if native else stay_id
+                    if key in resumed_map:
+                        cached = resumed_map[key]
+                        if cached.get("ground_truth") == dict(patient["labels"]):
+                            batch_resumed.append((patient, cached))
+                            continue
+                    to_run.append(patient)
 
-                    if str(prediction["stay_id"]) != stay_id:
+                batch_results = []
+                if to_run:
+                    # Outcome labels are reserved for evaluation.
+                    inputs = [
+                        {
+                            key: value
+                            for key, value in patient.items()
+                            if key not in {
+                                "labels",
+                                "ground_truth",
+                                "label",
+                            }
+                        }
+                        for patient in to_run
+                    ]
+
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    active_started = time.perf_counter()
+                    batch_results = architecture.predict_batch(inputs)
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    active_seconds += time.perf_counter() - active_started
+                    if hasattr(architecture, "last_batch_usage"):
+                        for key, value in architecture.last_batch_usage.items():
+                            usage_totals[key] = usage_totals.get(key, 0) + value
+
+                    if len(batch_results) != len(to_run):
                         raise RuntimeError(
-                            "Predictions do not match the input stay order."
+                            "Prediction count does not match batch size."
                         )
 
+                resumed_lookup = {
+                    (str(p.get("sample_id", p["stay_id"])) if native else str(p["stay_id"])): cached
+                    for p, cached in batch_resumed
+                }
+                fresh_iter = iter(batch_results)
+
+                for patient in batch:
+                    stay_id = str(patient["stay_id"])
                     sample_id = str(patient.get("sample_id", stay_id))
-                    if native and prediction.get("sample_id") != sample_id:
-                        raise RuntimeError("Predictions do not match native stay/hour sample IDs.")
+                    key = sample_id if native else stay_id
+
+                    if key in resumed_lookup:
+                        result = resumed_lookup[key]
+                        resumed_used += 1
+                    else:
+                        prediction = next(fresh_iter)
+                        if str(prediction["stay_id"]) != stay_id:
+                            raise RuntimeError(
+                                "Predictions do not match the input stay order."
+                            )
+                        if native and prediction.get("sample_id") != sample_id:
+                            raise RuntimeError("Predictions do not match native stay/hour sample IDs.")
+                        if (
+                            not isinstance(prediction.get("traces"), list)
+                            or not prediction["traces"]
+                        ):
+                            raise RuntimeError(
+                                f"Missing execution trace for stay {stay_id}."
+                            )
+                        result = dict(prediction)
+                        if not prediction.get("prediction_available", True):
+                            raise RuntimeError(f"Incomplete prediction for {sample_id}; the run stops without aggregate metrics.")
+                        result["ground_truth"] = dict(patient["labels"])
+                        result["available_modalities"] = (
+                            patient["available_modalities"]
+                        )
+                        result["complete_case"] = bool(
+                            patient["complete_case"]
+                        )
+                        result["ehr_truncated"] = bool(
+                            patient.get("ehr_truncated", False)
+                        )
+
                     if not native and stay_id in seen_stays:
                         raise RuntimeError(
                             f"Duplicate prediction for stay {stay_id}."
                         )
-                        
-                    if (
-                        not isinstance(prediction.get("traces"), list)
-                        or not prediction["traces"]
-                    ):
-                        raise RuntimeError(
-                            f"Missing execution trace for stay {stay_id}."
-                        )
-
-                    result = dict(prediction)
-                    if not prediction.get("prediction_available", True):
-                        raise RuntimeError(f"Incomplete prediction for {sample_id}; the run stops without aggregate metrics.")
-
-                    result["ground_truth"] = dict(patient["labels"])
-                    result["available_modalities"] = (
-                        patient["available_modalities"]
-                    )
-                    result["complete_case"] = bool(
-                        patient["complete_case"]
-                    )
-                    result["ehr_truncated"] = bool(
-                        patient.get("ehr_truncated", False)
-                    )
 
                     handle.write(
                         json.dumps(result, allow_nan=False) + "\n"
@@ -308,12 +366,17 @@ def inference_pipeline(args, wandb_run):
                         seen_stays.add(stay_id)
 
                 # Preserve completed batches if a later batch fails.
-                handle.flush()
+                if to_run or batch_index % 100 == 0:
+                    handle.flush()
 
-                wandb_run.log({
-                    ("inference/completed_examples" if native else "inference/completed_stays"): len(results),
-                    "inference/completed_batches": batch_index,
-                })
+                if to_run or batch_index % 100 == 0:
+                    wandb_run.log({
+                        ("inference/completed_examples" if native else "inference/completed_stays"): len(results),
+                        "inference/completed_batches": batch_index,
+                    })
+        handle.flush()
+    if resumed_used:
+        print(f"[resume] Reused {resumed_used}/{len(results)} predictions; computed {len(results) - resumed_used} newly.", flush=True)
 
     if not results:
         raise RuntimeError("Inference produced no results.")

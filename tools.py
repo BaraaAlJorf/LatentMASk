@@ -2521,6 +2521,54 @@ class NativeEngine:
         self.usage["latent_positions"] += batch_size
         return {"last": hidden[:, -1:, :].to(self.device), "logits": logits, "cache": returned_cache}
 
+    def step_batch_tokens(self, cache, token_ids, need_logits=True):
+        batch_size = token_ids.shape[0]
+        ids = token_ids.to(device=self.device, dtype=torch.long).unsqueeze(1)
+        inputs = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+        if self.bridge.family == "gemma4":
+            inputs["position_ids"] = torch.zeros_like(ids)
+        slots_batch = [{} for _ in range(batch_size)]
+        locations = [{} for _ in range(batch_size)]
+        hidden, logits, returned_cache = self._call_batch(inputs, locations, slots_batch, cache, True, need_logits)
+        self.usage["input_positions"] += batch_size
+        return {"last": hidden[:, -1:, :].to(self.device), "logits": logits, "cache": returned_cache}
+
+    def generate_batch_trajectories(self, conversations, max_tokens=None):
+        """Batched greedy rollout returning per-row hidden state trajectories [T_i, width]."""
+        maximum = self.args.max_new_tokens if max_tokens is None else max_tokens
+        outputs = self.features_batch(conversations, use_cache=True, need_logits=True)
+        batch_size = len(conversations)
+        eos = self.model.generation_config.eos_token_id
+        eos_ids = set(eos if isinstance(eos, (list, tuple)) else [eos]) - {None}
+        special = set(self.tokenizer.all_special_ids)
+        pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else (next(iter(eos_ids)) if eos_ids else 0)
+        finished = [False] * batch_size
+        states = [[] for _ in range(batch_size)]
+        for step in range(maximum):
+            next_tokens = outputs["logits"].argmax(dim=-1)
+            feed = []
+            for i in range(batch_size):
+                if finished[i]:
+                    feed.append(pad_id)
+                    continue
+                tok = int(next_tokens[i].item())
+                if tok in eos_ids:
+                    finished[i] = True
+                    feed.append(pad_id)
+                else:
+                    states[i].append(outputs["last"][i])
+                    self.usage["generated_positions"] += 1
+                    self.usage["generated_text_tokens"] += int(tok not in special)
+                    feed.append(tok)
+            if all(finished) or step == maximum - 1:
+                break
+            outputs = self.step_batch_tokens(
+                outputs["cache"],
+                torch.tensor(feed, device=self.device, dtype=torch.long),
+                need_logits=True,
+            )
+        return [torch.cat(s, dim=0) if s else outputs["last"][i][:0] for i, s in enumerate(states)]
+
     def generate(self, conversation, slots=None, *, stop_at_answer=False, max_tokens=None):
         """Greedy native rollout; appends \\nAnswer: on cache if stop_at_answer reaches EOS/cap early."""
         maximum = self.args.max_new_tokens if max_tokens is None else max_tokens
@@ -2736,7 +2784,8 @@ class BaselineToolbox:
         conversation = messages(patient, owner.args.task, agent["data_access"], agent=agent["id"], instruction=PLAN)
         with torch.no_grad():
             if plan_ids is None:
-                output = owner.sender.generate(conversation)
+                max_plan = min(owner.args.max_new_tokens, getattr(owner.args, "teacher_max_new_tokens", None) or owner.args.max_new_tokens)
+                output = owner.sender.generate(conversation, max_tokens=max_plan)
                 trajectory, plan_ids = output["trajectory"], output["ids"]
             else:
                 output = owner.sender.features(conversation, target_ids=plan_ids, need_logits=False)
@@ -3017,6 +3066,35 @@ class BaselineArchitecture:
                         handle.write(json.dumps(item) + "\n")
         return output["logits"], traces
 
+    def _predict_interlat_batch(self, clean_batch):
+        """Batched Interlat sender rollouts at inference_batch_size matching teacher_max_new_tokens."""
+        max_plan = min(self.args.max_new_tokens, getattr(self.args, "teacher_max_new_tokens", None) or self.args.max_new_tokens)
+        per_patient = [[] for _ in clean_batch]
+        traces = [[] for _ in clean_batch]
+        with torch.no_grad():
+            for agent in self.agents:
+                aid = agent["id"]
+                chats = [messages(p, self.args.task, agent["data_access"], agent=aid, instruction=PLAN) for p in clean_batch]
+                trajs = self.sender.generate_batch_trajectories(chats, max_tokens=max_plan)
+                for i, (patient, traj) in enumerate(zip(clean_batch, trajs)):
+                    per_patient[i].append(traj.detach())
+                    traces[i].append({"tool": "interlat_send", "agent_id": aid,
+                                      "sample_id": sample_key(patient), "source_sample_id": sample_key(patient),
+                                      "positions": len(traj)})
+        pairs = []
+        for i, patient in enumerate(clean_batch):
+            self.tools.begin(patient)
+            output = self.tools.interlat_receive(patient, torch.cat(per_patient[i]))
+            full_trace = traces[i] + list(self.tools.events)
+            pairs.append((output["logits"][-1], full_trace))
+        path = getattr(self.args, "trace_events_path", None)
+        if path:
+            with Path(path).open("a") as handle:
+                for trace in traces:
+                    for item in trace:
+                        handle.write(json.dumps(item) + "\n")
+        return pairs
+
     def predict_batch(self, batch):
         started = time.perf_counter()
         engines = [self.engine] + ([self.sender] if self.sender is not self.engine else []) + ([self.compressor] if self.compressor else [])
@@ -3026,6 +3104,8 @@ class BaselineArchitecture:
         if self.method == "recursivemas" and len(clean_batch) > 1:
             batch_logits, batch_traces = self._predict_recursivemas_batch(clean_batch)
             pairs = [(batch_logits[i], batch_traces[i]) for i in range(len(clean_batch))]
+        elif self.method == "interlat" and len(clean_batch) > 1:
+            pairs = self._predict_interlat_batch(clean_batch)
         else:
             pairs = [self.predict_one(clean) for clean in clean_batch]
         for patient, (logits, trace) in zip(batch, pairs):

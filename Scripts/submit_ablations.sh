@@ -346,7 +346,10 @@ def script_text(node, config):
         lines.append(shlex.join([config['python'], str(Path(node['cwd']) / 'training.py'), 'select',
                                  '--runs-root', str(root / 'trials'), '--output', str(root / 'selection.json'),
                                  '--expected-trials', expected]))
-    lines.append('exec ' + shlex.join(node['argv']))
+    argv = list(node['argv'])
+    if node.get('resume_predictions'):
+        argv = [*argv, '--resume_predictions', node['resume_predictions']]
+    lines.append('exec ' + shlex.join(argv))
     return '\n'.join(lines) + '\n'
 
 
@@ -425,6 +428,13 @@ def retry_failed(nodes, state, directory):
         node.setdefault('attempts', []).append(attempt)
         node.pop('retry_intent')
         node.pop('job_id')
+        node.pop('resume_predictions', None)
+        if node.get('phase') in {'test', 'test_select'} and os.environ.get('AGENTI_NO_RESUME_PREDICTIONS') != '1':
+            preserved_out = Path(node['phase_output']).with_name(Path(node['phase_output']).name + '.failed-job-' + job)
+            if preserved_out.is_dir() and not list(preserved_out.rglob('metrics.json')):
+                pred_files = sorted(preserved_out.rglob('predictions.jsonl'))
+                if len(pred_files) == 1 and pred_files[0].stat().st_size > 0:
+                    node['resume_predictions'] = str(pred_files[0].resolve())
         node.update(state='RETRY_READY')
         state['events'].append({'type': 'retry_failed_attempt', 'label': node['label'], **attempt})
         save(directory / 'state.json', state)
@@ -513,6 +523,8 @@ def submit(nodes, config, directory):
         node['requested_gres'], node['requested_constraint'] = gpu_request(node, config)
         if old and old.get('attempts'):
             node['attempts'] = old['attempts']
+        if old and old.get('resume_predictions'):
+            node['resume_predictions'] = old['resume_predictions']
         state['nodes'][node['name']] = node
         save(state_path, state)
         try:
