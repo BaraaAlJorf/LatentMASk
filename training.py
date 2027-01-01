@@ -441,6 +441,24 @@ def latcom_stage1_weights(update, total_updates):
             "alignment": 0.01 + (0.2 - 0.01) * fraction}
 
 
+def _normalize_identity(value):
+    """Strip legacy non-deterministic ParquetSchema object-repr hashes while keeping all file/cohort hashes."""
+    if not isinstance(value, dict):
+        return value
+    cleaned = json.loads(json.dumps(value))
+    def _clean_files(node):
+        if isinstance(node, dict):
+            files = node.get("files")
+            if isinstance(files, dict):
+                for entry in files.values():
+                    if isinstance(entry, dict):
+                        entry.pop("schema_sha256", None)
+            for child in node.values():
+                _clean_files(child)
+    _clean_files(cleaned)
+    return cleaned
+
+
 def select_best(runs_root, output, expected_trials=5):
     """Only completed training summaries and validation scores are consulted."""
     summaries = sorted(Path(runs_root).resolve().rglob("training_summary.json"))
@@ -452,7 +470,7 @@ def select_best(runs_root, output, expected_trials=5):
         score = value["best_validation_auroc"]
         if not isinstance(score, (int, float)) or not math.isfinite(score):
             raise ValueError(f"Invalid validation score: {path}")
-        identity = value["identity"]
+        identity = _normalize_identity(value["identity"])
         identities.append(identity)
         checkpoint = checkpoint_path(value["checkpoint"])
         candidates.append({"checkpoint": str(checkpoint), "validation_auroc": score,
@@ -641,7 +659,7 @@ def prepare_targets(args, model, processor, train_loader):
 
 
 def _compatible_target_identity(saved, expected):
-    if saved == expected:
+    if saved == expected or _normalize_identity(saved) == _normalize_identity(expected):
         return True
     # Allow a larger superset teacher bank (e.g. N=1000) to serve nested subsets (N=10, 50, 100, 500).
     for key in ("model_id", "model_revision", "task", "modalities", "teacher_seed",

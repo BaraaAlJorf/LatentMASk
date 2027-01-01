@@ -4913,7 +4913,7 @@ def _file_identity(path):
     stat = path.stat()
     return {"path": str(path), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
             "rows": metadata.num_rows, "row_groups": metadata.num_row_groups,
-            "schema_sha256": hashlib.sha256(str(metadata.schema).encode()).hexdigest()}
+            "schema_sha256": hashlib.sha256(str(metadata.schema.to_arrow_schema()).encode()).hexdigest()}
 
 
 class ByteLRU:
