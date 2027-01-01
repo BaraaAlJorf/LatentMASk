@@ -837,6 +837,39 @@ def recursive_outer_loss(architecture, patient, bank):
     return token_ce(output, ids)
 
 
+def _precache_latcom_rollouts(architecture, train_loader, rollout_cache, batch_size=4):
+    """Pre-compute frozen LatCom sender rollouts in batches for higher GPU utilization and ~4x speed."""
+    if hasattr(architecture.model, "_frozen_weight_offloader"):
+        return
+    patients = [p for batch in train_loader for p in batch]
+    if not patients:
+        return
+    steps = architecture.config["latent_steps"]
+    dtype = architecture.engine.bridge.dtype
+    with torch.no_grad():
+        for agent in architecture.agents:
+            aid = agent["id"]
+            eligible = [p for p in patients if aid in p["available_modalities"]]
+            for start in range(0, len(eligible), batch_size):
+                chunk = eligible[start:start + batch_size]
+                chats = [
+                    messages(p, architecture.args.task, agent["data_access"], agent=aid, instruction=PLAN)
+                    for p in chunk
+                ]
+                output = architecture.engine.features_batch(chats, use_cache=True, need_logits=False)
+                step_states = []
+                for _ in range(steps):
+                    latent = architecture.alignment(output["last"].squeeze(1)).to(dtype=dtype)
+                    step_states.append(latent)
+                    output = architecture.engine.step_batch(output["cache"], latent, need_logits=False)
+                stacked = torch.stack(step_states, dim=1).detach().cpu()  # [B, steps, width]
+                for i, patient in enumerate(chunk):
+                    key = ("latcom", architecture.args.task, sample_key(patient), aid)
+                    rollout_cache[key] = stacked[i]
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def _cached_latcom_rollout(architecture, patient, agent, rollout_cache):
     if rollout_cache is None:
         return architecture.tools.aligned_latent_rollout(patient, agent, architecture.engine, architecture.alignment)[0]
@@ -1202,6 +1235,8 @@ def train_baseline(args, architecture, train_loader, val_loader, wandb_run):
     rollout_cache = {}
     val_cache = {}
     try:
+        if phase in {"latcom_stage1", "latcom_stage2"}:
+            _precache_latcom_rollouts(architecture, train_loader, rollout_cache, batch_size=4)
         for epoch in range(start_epoch, training_epochs+1):
             sampler = getattr(train_loader, "sampler", None)
             if hasattr(sampler, "set_epoch"):
