@@ -134,7 +134,7 @@ for TASK_ROW in "${TASKS[@]}"; do
         if [[ "$MODEL_KEY" == qwen27b || "$MODEL_KEY" == medgemma26b ]]; then IS_SCALING_MODEL=1; fi
         PREP_LABEL="baselines/$TASK_KEY/$MODEL_KEY/shared_targets"
         PREP_OUTPUT="$AGENTI_REPO_DIR/results/experiments/shared_baseline_targets/$TASK_KEY/$MODEL_KEY"
-        if ((IS_SCALING_MODEL == 0)); then
+        if ((IS_SCALING_MODEL == 0)) || [[ "$DATASET" == mimic ]]; then
             for METHOD in interlat latcom recursivemas; do
                 matches "$METHOD" "${METHOD_FILTER[@]}" || continue
                 common_arguments 42
@@ -154,8 +154,8 @@ for TASK_ROW in "${TASKS[@]}"; do
             common_arguments "$SEED"
             for METHOD in "${METHODS[@]}"; do
                 matches "$METHOD" "${METHOD_FILTER[@]}" || continue
-                # Model-size scaling backbones (26B/27B) run training-free SingleAgent + LatentMAS (paired with proposal_hop1).
-                if ((IS_SCALING_MODEL == 1)) && [[ "$METHOD" != single_agent && "$METHOD" != latentmas ]]; then continue; fi
+                # Model-size scaling backbones (26B/27B): all baselines (seed 42) on MIMIC; SingleAgent + LatentMAS on external tasks.
+                if ((IS_SCALING_MODEL == 1)) && [[ "$DATASET" != mimic && "$METHOD" != single_agent && "$METHOD" != latentmas ]]; then continue; fi
                 # Deterministic training-free baselines (greedy decoding) are identical across seeds; run seed 42 only.
                 if [[ "$SEED" != "42" && ( "$METHOD" == single_agent || "$METHOD" == text_mas || "$METHOD" == latentmas ) ]]; then continue; fi
                 # The baseline card paths are explicit here.
